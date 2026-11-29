@@ -8,6 +8,7 @@ import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
+from tempfile import NamedTemporaryFile
 
 from .live_timing import readonly
 
@@ -15,8 +16,10 @@ from .live_timing import readonly
 STARTING_BUDGET = Decimal("100.00")
 PAPER_ENTRY_CAP = (STARTING_BUDGET * Decimal(".10")).quantize(Decimal(".01"))
 PAPER_LOSS_CAP = (STARTING_BUDGET * Decimal(".20")).quantize(Decimal(".01"))
+ACTIVITY_SECONDS = 15 * 60
 ZERO = Decimal(0)
 ACTIVE = ("sent", "open", "settling")
+LEGACY_STRATEGY = "settlement-edge"
 TRANSITIONS = {"sent": {"open", "no_fill", "unverified"}, "open": {"open", "settling", "closed"},
                "settling": {"settling", "closed"}}
 
@@ -83,6 +86,10 @@ class PaperAccount:
                     id INTEGER PRIMARY KEY CHECK(id=1), heartbeat_at REAL NOT NULL,
                     entries_allowed INTEGER NOT NULL, state TEXT NOT NULL, reason TEXT
                 );
+                CREATE TABLE IF NOT EXISTS paper_baseline (
+                    id INTEGER PRIMARY KEY CHECK(id=1), strategy TEXT NOT NULL,
+                    archive TEXT NOT NULL
+                );
             """)
             db.execute("INSERT OR IGNORE INTO account(id,started_at) VALUES(1,?)", (now,))
 
@@ -133,6 +140,54 @@ class PaperAccount:
         with closing(self._connect()) as db:
             return self._realized(db)
 
+    def strategy(self):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT strategy FROM paper_baseline WHERE id=1").fetchone()
+            return row[0] if row else LEGACY_STRATEGY
+
+    def start_baseline(self, strategy, now):
+        """Archive the flat paper ledger and start this named experiment once."""
+        if not strategy or strategy == LEGACY_STRATEGY:
+            raise ValueError("A new paper strategy is required")
+        with self._live_gate(lock=True) as (paused_at, _):
+            if paused_at is None:
+                raise ValueError("Live entries must already be paused")
+            with readonly(self.live_journal) as live:
+                if live.execute("SELECT 1 FROM trades WHERE state='active'").fetchone():
+                    raise ValueError("The live account still has an unresolved trade")
+            with self._write(timeout=5) as db:
+                prior = db.execute("SELECT strategy,archive FROM paper_baseline WHERE id=1").fetchone()
+                if prior and prior["strategy"] == strategy:
+                    archive = self.path.parent / prior["archive"]
+                    if not archive.is_file():
+                        raise ValueError("The existing paper baseline archive is missing")
+                    return archive, False
+                if db.execute("SELECT 1 FROM trades WHERE closed_at IS NULL").fetchone():
+                    raise ValueError("The paper account still has an unresolved trade")
+                with NamedTemporaryFile(prefix="paper-archive-", suffix=".sqlite3", dir=self.path.parent,
+                                        delete=False) as destination:
+                    archive = Path(destination.name)
+                try:
+                    with readonly(self.path) as original, closing(sqlite3.connect(archive)) as copy:
+                        original.backup(copy)
+                        if copy.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                            raise ValueError("Paper ledger backup failed its integrity check")
+                        copy.execute("PRAGMA journal_mode=DELETE")
+                    next_id = db.execute("SELECT coalesce(max(id),0)+1 FROM events").fetchone()[0]
+                    for table in ("trades", "entry_skips", "worker_status", "events"):
+                        db.execute(f"DELETE FROM {table}")
+                    db.execute("UPDATE account SET started_at=?,realized='0' WHERE id=1", (now,))
+                    db.execute("INSERT OR REPLACE INTO paper_baseline VALUES(1,?,?)", (strategy, archive.name))
+                    db.execute("INSERT INTO events(id,at,kind,payload) VALUES(?,?,?,?)",
+                               (next_id, now, "baseline_started", _dump({
+                                   "message": f"Started {strategy} with a fresh paper allocation.",
+                                   "balance": STARTING_BUDGET, "realized_pnl": ZERO,
+                               })))
+                except (OSError, sqlite3.Error, ValueError):
+                    archive.unlink(missing_ok=True)
+                    raise
+                return archive, True
+
     @staticmethod
     def _realized(db):
         return Decimal(db.execute("SELECT realized FROM account WHERE id=1").fetchone()[0])
@@ -164,9 +219,39 @@ class PaperAccount:
         with closing(self._connect()) as db:
             return db.execute("SELECT 1 FROM trades WHERE window_start=?", (window_start,)).fetchone() is not None
 
-    def skip(self, slug, signal_at, now, reason):
-        with closing(self._connect()) as db, db:
-            db.execute("INSERT OR IGNORE INTO entry_skips VALUES(?,?,?,?)", (slug, signal_at, now, reason))
+    def skip(self, slug, signal_at, now, reason, *, side=None, quantity=None, limit=None):
+        with self._write() as db:
+            added = db.execute("INSERT OR IGNORE INTO entry_skips VALUES(?,?,?,?)",
+                               (slug, signal_at, now, reason)).rowcount
+            if added:
+                self._event(db, "entry_skipped", now, {
+                    "slug": slug, "side": side, "requested_quantity": quantity,
+                    "limit_price": limit, "reason": reason,
+                })
+
+    def activity(self, now, decisions_path=None):
+        """Publish one activity summary per interval, even if there were no entries."""
+        with self._write() as db:
+            previous = db.execute("SELECT at FROM events WHERE kind='activity_update' ORDER BY id DESC LIMIT 1").fetchone()
+            if previous and now < previous[0] + ACTIVITY_SECONDS:
+                return previous[0] + ACTIVITY_SECONDS
+            status = db.execute("SELECT entries_allowed,state FROM worker_status WHERE id=1").fetchone()
+            if status is None:
+                return now + 5
+            started = db.execute("SELECT started_at FROM account WHERE id=1").fetchone()[0]
+            since = previous[0] if previous else max(started, now - ACTIVITY_SECONDS)
+            orders = db.execute("SELECT count(*) FROM trades WHERE sent_at>? AND sent_at<=?", (since, now)).fetchone()[0]
+            skips = db.execute("SELECT count(*) FROM entry_skips WHERE at>? AND at<=?", (since, now)).fetchone()[0]
+            closes = db.execute("""SELECT count(*) FROM trades
+                                WHERE state='closed' AND closed_at>? AND closed_at<=?""", (since, now)).fetchone()[0]
+            message = (f"Worker online and {status['state']} · {orders} paper orders sent · "
+                       f"{skips} entry skips · {closes} closes since the last activity check.")
+            if decisions_path is not None and decisions_path.is_file():
+                message += "\n" + _decision_activity(decisions_path, since, now)
+            self._event(db, "activity_update", now, {
+                "entries_allowed": bool(status["entries_allowed"]), "message": message,
+            })
+            return now + ACTIVITY_SECONDS
 
     def send(self, window, signal_at, now, payload):
         """Reserve the only pending order and this window's attempt before matching it."""
@@ -223,6 +308,36 @@ def _trade_event(slug, state, data):
             "remaining": data.get("remaining"), "coverage": data.get("coverage")}
 
 
+def _decision_activity(path, since, now):
+    try:
+        with readonly(path) as db:
+            rows = db.execute("""SELECT reason,json_extract(payload,'$.account_state'),count(*)
+                                 FROM decisions WHERE at>? AND at<=? GROUP BY 1,2""", (since, now)).fetchall()
+    except (OSError, sqlite3.Error):
+        return "Decision counts were temporarily unavailable."
+    samples = 0
+    blocked = Counter()
+    for reason, state, count in rows:
+        samples += count
+        if state in (None, "flat"):
+            if reason == "scalp_candidate":
+                continue
+            if reason.startswith("best edge "):
+                reason = "edge below minimum"
+        else:
+            reason = state
+        blocked[reason] += count
+    text = f"{samples} sampled entry checks · {sum(blocked.values())} skipped checks."
+    if blocked:
+        top = blocked.most_common(5)
+        reasons = [f"{reason} ×{count}" for reason, count in top]
+        remaining = sum(blocked.values()) - sum(count for _, count in top)
+        if remaining:
+            reasons.append(f"other reasons ×{remaining}")
+        text += "\n" + " · ".join(reasons)
+    return text
+
+
 def _trade_events(trade, now, state, data):
     base = _trade_event(trade["slug"], state, data)
     if trade["state"] == "sent":
@@ -274,7 +389,7 @@ def report(path, since, now, *, detail=False):
               "loss_guard": False, "active": None, "states": {}, "entry_outcomes": {}, "skip_reasons": {},
               "pnl_with_coverage_gap": ZERO, "closed_with_coverage_gap": 0, "closed_in_period": 0,
               "last_heartbeat": None, "entries_allowed": False, "worker_state": None, "worker_reason": None,
-              "latest_id": 0}
+              "latest_id": 0, "strategy": LEGACY_STRATEGY}
     if not path.is_file():
         return result
     with readonly(path) as db:
@@ -285,6 +400,10 @@ def report(path, since, now, *, detail=False):
         account = db.execute("SELECT started_at,realized FROM account WHERE id=1").fetchone()
         if account is None:
             return result
+        if _has_table(db, "paper_baseline"):
+            baseline = db.execute("SELECT strategy FROM paper_baseline WHERE id=1").fetchone()
+            if baseline:
+                result["strategy"] = baseline["strategy"]
         if _has_table(db, "worker_status"):
             status = db.execute("SELECT * FROM worker_status WHERE id=1").fetchone()
             if status is not None:

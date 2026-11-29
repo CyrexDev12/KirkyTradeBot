@@ -30,6 +30,8 @@ from .events import Calendar, Detector, front_month_expiry
 from .models import MODEL_INFO, ModelSet
 from .oil_d_shadow_inputs import ShadowInputs, publish_shadow_inputs
 
+from .oil_d_scalp_data import ScalpData
+
 logger = logging.getLogger(__name__)
 ANNOUNCE_AHEAD = 1800  # announce scheduled high/medium releases 30 minutes ahead
 
@@ -37,11 +39,12 @@ ANNOUNCE_AHEAD = 1800  # announce scheduled high/medium releases 30 minutes ahea
 class SharedFeed:
     """Wraps a Feed so N model workers share each read within a tick (2-second cache)."""
 
-    def __init__(self, feed, clock=time.time, ttl=2.0, capture=None):
+    def __init__(self, feed, clock=time.time, ttl=2.0, capture=None, *, on_seconds=None):
         self.feed, self.clock, self.ttl, self._cache = feed, clock, ttl, {}
         self.capture = capture
+        self.on_seconds = on_seconds
 
-    async def _get(self, key, call, *, requested_after=None, signal_input=False):
+    async def _get(self, key, call, *, requested_after=None, signal_input=False, on_fetch=None):
         hit = self._cache.get(key)
         if hit and self.clock() - hit[0] < self.ttl and (requested_after is None or hit[2] >= requested_after):
             if isinstance(hit[1], Exception):
@@ -55,10 +58,13 @@ class SharedFeed:
         except ERRORS as exc:
             self._cache[key] = (self.clock(), exc, requested_at)
             raise
-        self._cache[key] = (self.clock(), value, requested_at)
+        received_at = self.clock()
+        self._cache[key] = (received_at, value, requested_at)
         if len(self._cache) > 500:
             cutoff = self.clock() - 60
             self._cache = {k: v for k, v in self._cache.items() if v[0] >= cutoff}
+        if on_fetch is not None:
+            await on_fetch(value, received_at)
         return value
 
     async def window(self, product, start):
@@ -84,7 +90,8 @@ class SharedFeed:
                                signal_input="-wti-updown-15m-" in slug)
 
     async def seconds(self, ids, lookback=120):
-        return await self._get(("s", tuple(ids), lookback), lambda: self.feed.seconds(ids, lookback), signal_input=True)
+        return await self._get(("s", tuple(ids), lookback), lambda: self.feed.seconds(ids, lookback),
+                               signal_input=True, on_fetch=self.on_seconds)
 
     async def minutes(self, ids, lookback=7200):
         return await self._get(("m", tuple(ids), lookback), lambda: self.feed.minutes(ids, lookback), signal_input=True)
@@ -130,14 +137,16 @@ class Desk:
         self.directory = directory or commodity.directory()
         self.clock, self.settings = clock, settings or commodity.settings()
         models = models or commodity.models()
-        self.feed = SharedFeed(feed, clock, capture=capture)
+        self._share_wti_inputs = any(product.key == "wti-15m" for product in self.settings.products)
+        self.feed = SharedFeed(feed, clock, capture=capture,
+                               on_seconds=self._record_scalp_reference if self._share_wti_inputs else None)
         self.calendar = calendar or Calendar(self.directory / "events.json", commodity.recurring, commodity.jumps)
         self.detector = Detector(roll_jump=commodity.roll_jump)
         self.info = InfoLog(self.directory / "info.sqlite3")
         self.rules = Rules.for_commodity(commodity, self.calendar, self.detector)
         self.modelset = ModelSet(self.calendar, self.detector)
-        self._share_wti_inputs = any(product.key == "wti-15m" for product in self.settings.products)
         self._last_wti_inputs = None
+        self._scalp_data = None
         self.workers = {}
         for model_id in models:
             if model_id not in MODEL_INFO:
@@ -150,6 +159,21 @@ class Desk:
                                             tag={"model": model_id, "model_name": MODEL_INFO[model_id][0],
                                                  "commodity": commodity.key})
         self.errors = {}
+
+    async def _record_scalp_reference(self, series, available_at):
+        seconds = series.get("wti")
+        if not seconds:
+            return
+        try:
+            if self._scalp_data is None:
+                self._scalp_data = await asyncio.to_thread(ScalpData, self.directory)
+            await asyncio.to_thread(self._scalp_data.record_reference, seconds, available_at)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if "scalp_reference" not in self.errors:
+                logger.warning("Could not record Oil D scalp reference history", exc_info=True)
+            self.errors["scalp_reference"] = f"{type(exc).__name__}: {exc}"[:200]
+        else:
+            self.errors.pop("scalp_reference", None)
 
     async def watch(self):
         """Update the detector and the info log before the models trade."""

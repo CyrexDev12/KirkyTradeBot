@@ -123,11 +123,14 @@ class PaperExecution:
         return ONE - best_offer if best_offer is not None else None
 
     def match_ioc(self, book: Book | None, *, side, action, quantity, limit, arrival_at, cutoff, quantity_step,
-                  fee_coefficient, market_open=True, exchange_max_age=None, minimum_quote_at=None) -> MatchResult:
+                  fee_coefficient, market_open=True, exchange_max_age=None, minimum_quote_at=None,
+                  consume=True) -> MatchResult:
+        """Match observed depth, or price the IOC without consuming depth."""
         if exchange_max_age is None:
             exchange_max_age = ENTRY_EXCHANGE_MAX_AGE if action == "buy" else EXCHANGE_MAX_AGE
         return self._match(book, side, action, quantity, limit, arrival_at, cutoff, quantity_step, fee_coefficient,
-                           market_open, exchange_max_age, minimum_quote_at, self.depth_share, target=False)
+                           market_open, exchange_max_age, minimum_quote_at, self.depth_share, target=False,
+                           consume=consume)
 
     def match_target(self, book: Book | None, *, side, quantity, limit, arrival_at, cutoff, quantity_step,
                      fee_coefficient, market_open=True, activated_at=None,
@@ -137,7 +140,7 @@ class PaperExecution:
                            market_open, EXCHANGE_MAX_AGE, activated_at, _share(depth_share), target=True)
 
     def _match(self, book, side, action, quantity, limit, arrival_at, cutoff, quantity_step, fee_coefficient,
-               market_open, exchange_max_age, minimum_quote_at, share, *, target):
+               market_open, exchange_max_age, minimum_quote_at, share, *, target, consume=True):
         size, price, step, theta = map(_amount, (quantity, limit, quantity_step, fee_coefficient))
         if (side not in ("UP", "DOWN") or action not in ("buy", "sell") or not ZERO < price < ONE
                 or step <= ZERO or size < step or size != _aligned(size, step) or theta < ZERO
@@ -181,7 +184,8 @@ class PaperExecution:
             take = min(remaining, _aligned(available, step))
             if not take:
                 continue
-            spent[native_price] = spent.get(native_price, ZERO) + take
+            if consume:
+                spent[native_price] = spent.get(native_price, ZERO) + take
             matched.append((price if target else level_price, take))
             remaining -= take
             if not remaining:
@@ -287,13 +291,14 @@ class PaperExits:
         self._covered_until = min(self._covered_until, active_at) if market_open else active_at
         return None
 
-    def _apply(self, at, match, kind, events):
+    def _apply(self, at, match, kind, events, *, limit=None, record_unfilled=False):
         if match.quantity:
             self.remaining -= match.quantity
             self.gross += match.gross
             self.fees += match.fee
-        if kind == "stop_ioc" or match.quantity:
-            limit = self._stop_limit if kind == "stop_ioc" else self.target
+        if record_unfilled or kind == "stop_ioc" or match.quantity:
+            if limit is None:
+                limit = self._stop_limit if kind == "stop_ioc" else self.target
             events.append(ExitEvent(kind, at, match, match.quantity, match.gross, limit))
         if not self.remaining:
             self.state = "closed"

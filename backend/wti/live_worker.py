@@ -857,7 +857,8 @@ async def run(directory, store):
         if shadow_enabled:
             tasks.append(asyncio.create_task(run_oil_d_shadow(directory, stop, stream.snapshot)))
         if paper_enabled:
-            tasks.append(asyncio.create_task(run_oil_d_paper(directory, stop, stream.snapshot, live_journal=store.path)))
+            tasks.append(asyncio.create_task(run_oil_d_paper(directory, stop, stream.snapshot, live_journal=store.path,
+                                                           book_updates=stream)))
         if pilot and enable:
             tasks.append(asyncio.create_task(prepare_entry_contracts(pilot, stop)))
         if budget is not None:

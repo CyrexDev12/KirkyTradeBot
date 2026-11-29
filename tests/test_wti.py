@@ -194,6 +194,53 @@ class FakeFeed:
         return {"wti": list(enumerate(closes()))}
 
 
+def test_shared_feed_records_only_successful_seconds_fetches():
+    from backend.wti.worker import SharedFeed
+
+    now = [1000.0]
+
+    class TimedFeed(FakeFeed):
+        fail_seconds = False
+
+        async def seconds(self, ids, lookback=120):
+            now[0] += 0.25
+            if self.fail_seconds:
+                self._count("seconds")
+                raise FeedError("index unavailable")
+            return await super().seconds(ids, lookback)
+
+    raw = TimedFeed(lambda: now[0])
+    captures = []
+
+    async def capture(series, received_at):
+        captures.append((series, received_at))
+
+    feed = SharedFeed(raw, lambda: now[0], on_seconds=capture)
+    ids = ["commodity:wti"]
+
+    async def requests():
+        first = await feed.seconds(ids)
+        assert await feed.seconds(ids) is first
+        await feed.minutes(ids)
+        assert captures == [(first, 1000.25)]
+
+        now[0] += 2
+        raw.fail_seconds = True
+        with pytest.raises(FeedError, match="index unavailable"):
+            await feed.seconds(ids)
+        raw.fail_seconds = False
+        with pytest.raises(FeedError, match="index unavailable"):
+            await feed.seconds(ids)
+        assert captures == [(first, 1000.25)]
+
+        now[0] += 2
+        recovered = await feed.seconds(ids)
+        assert captures == [(first, 1000.25), (recovered, 1004.75)]
+        assert raw.calls == {"seconds": 3, "minutes": 1}
+
+    asyncio.run(requests())
+
+
 @pytest.mark.parametrize("commodity", (WTI, NATGAS), ids=("wti", "natgas"))
 def test_desk_starts_with_environment_settings(tmp_path, monkeypatch, commodity):
     from backend.wti.worker import Desk
@@ -205,6 +252,61 @@ def test_desk_starts_with_environment_settings(tmp_path, monkeypatch, commodity)
     for worker in desk.workers.values():
         assert worker.settings is desk.settings
         assert list(worker.products) == [f"{commodity.key}-1h"]
+
+
+def test_desk_persists_fresh_reference_fetched_between_model_ticks(tmp_path, monkeypatch):
+    from backend.wti.oil_d_scalp_data import ScalpData
+    from backend.wti.worker import Desk
+
+    first_fetch_at = ts(2026, 11, 24, 3, 5)
+    now = [first_fetch_at]
+    source = FakeFeed(lambda: now[0])
+    settings = Settings(products=wti_products(("15m",)), max_index_age=30)
+    desk = Desk(source, settings, models=("A", "B", "C"), directory=tmp_path, clock=lambda: now[0])
+    first_model_tick = desk.workers["A"].tick
+
+    async def slow_model_tick():
+        await first_model_tick()
+        now[0] += 3
+
+    monkeypatch.setattr(desk.workers["A"], "tick", slow_model_tick)
+    asyncio.run(desk.tick())
+
+    scalp = ScalpData(tmp_path)
+    before_refetch = scalp.reference(first_fetch_at + 2.5)
+    after_refetch = scalp.reference(first_fetch_at + 3)
+    assert (before_refetch.index_at, before_refetch.available_at) == (first_fetch_at - 1, first_fetch_at)
+    assert (after_refetch.index_at, after_refetch.available_at) == (first_fetch_at + 2, first_fetch_at + 3)
+    assert source.calls["seconds"] == 2
+
+
+def test_desk_seconds_fetch_recovers_after_reference_recording_failure(tmp_path, monkeypatch):
+    from backend.wti.oil_d_scalp_data import ScalpData
+    from backend.wti.worker import Desk
+
+    first_fetch_at = ts(2026, 11, 24, 3, 5)
+    now = [first_fetch_at]
+    settings = Settings(products=wti_products(("15m",)))
+    desk = Desk(FakeFeed(lambda: now[0]), settings, models=("D",), directory=tmp_path, clock=lambda: now[0])
+    record_reference = ScalpData.record_reference
+
+    def temporary_record_failure(data, seconds, available_at):
+        if available_at == first_fetch_at:
+            raise OSError("temporary reference write failure")
+        record_reference(data, seconds, available_at)
+
+    monkeypatch.setattr(ScalpData, "record_reference", temporary_record_failure)
+    ids = ["commodity:wti"]
+
+    async def requests():
+        assert (await desk.feed.seconds(ids))["wti"]
+        assert desk.errors["scalp_reference"] == "OSError: temporary reference write failure"
+        now[0] += 2
+        assert (await desk.feed.seconds(ids))["wti"]
+        assert "scalp_reference" not in desk.errors
+
+    asyncio.run(requests())
+    assert ScalpData(tmp_path).reference(now[0]).available_at == now[0]
 
 
 def test_desk_runs_five_model_accounts_on_one_feed(tmp_path):

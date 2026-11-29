@@ -7,6 +7,7 @@ from dataclasses import asdict
 from datetime import datetime
 import json
 import logging
+from math import isfinite
 import os
 import sqlite3
 from threading import Lock
@@ -159,6 +160,9 @@ class StreamBookSource:
         self._last_frame_at = float("-inf")
         self._non_open = False
         self._closed_exchange_at = float("-inf")
+        self._trusted_trade_at = float("-inf")
+        self._book_revision = 0
+        self._book_waiters: set[asyncio.Future[None]] = set()
 
     def begin(self, window):
         with self._lock:
@@ -168,7 +172,7 @@ class StreamBookSource:
                 self._window = current
                 self._quotes = StreamQuotes(exchange_max_age=ENTRY_EXCHANGE_MAX_AGE)
                 self._last_accepted = None
-                self._last_frame_at = self._closed_exchange_at = float("-inf")
+                self._last_frame_at = self._closed_exchange_at = self._trusted_trade_at = float("-inf")
                 self._non_open = False
             self._generation += 1
             self._connected = False
@@ -192,6 +196,41 @@ class StreamBookSource:
                 return quote, False
             return None, self._non_open
 
+    def latest_exchange_time(self, slug: str) -> float | None:
+        """Return the newest trusted book, trade, or closure time for this contract."""
+        with self._lock:
+            if self._window is None or self._window[0] != slug:
+                return None
+            latest = max(self._closed_exchange_at, self._trusted_trade_at)
+            if self._last_accepted is not None:
+                latest = max(latest, self._last_accepted.exchange_at)
+            return latest if isfinite(latest) else None
+
+    def book_revision(self) -> int:
+        with self._lock:
+            return self._book_revision
+
+    async def wait_for_book(self, after_revision: int, timeout: float | None = None) -> int:
+        """Wait for a newer accepted book and return the latest revision."""
+        with self._lock:
+            if self._book_revision > after_revision:
+                return self._book_revision
+            waiter = asyncio.get_running_loop().create_future()
+            self._book_waiters.add(waiter)
+        try:
+            await asyncio.wait_for(waiter, timeout)
+        except TimeoutError:
+            pass
+        finally:
+            with self._lock:
+                self._book_waiters.discard(waiter)
+        return self.book_revision()
+
+    @staticmethod
+    def _wake_book_waiter(waiter):
+        if not waiter.done():
+            waiter.set_result(None)
+
     def observe(self, generation, row):
         slug, at, source, kind, payload = row
         with self._lock:
@@ -211,12 +250,28 @@ class StreamBookSource:
                 self._quotes.quote = None
                 return
             self._last_frame_at = at
+            if kind == "trade":
+                stamp = payload.get("exchange_at")
+                if stamp is not None and isfinite(stamp) and stamp <= at + 2:
+                    self._trusted_trade_at = max(self._trusted_trade_at, stamp)
             if kind == "book" and self._repeated_or_before_close(payload):
                 return
             accepted = self._quotes.update(at, kind, payload)
-            if accepted is not None:
-                self._last_accepted = accepted
-                self._non_open = False
+            if accepted is None:
+                return
+            self._last_accepted = accepted
+            self._non_open = False
+            self._book_revision += 1
+            if not self._book_waiters:
+                return
+            waiters, self._book_waiters = self._book_waiters, set()
+        for waiter in waiters:
+            loop = waiter.get_loop()
+            try:
+                loop.call_soon_threadsafe(self._wake_book_waiter, waiter)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
 
     def _repeated_or_before_close(self, payload):
         stamp = payload.get("exchange_at")

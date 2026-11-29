@@ -143,6 +143,8 @@ The live journal keeps timing records for evaluated entry attempts in `entry_tim
 
 ## Oil D 15-minute execution paper account
 
+See the [current Oil D paper handoff](OIL_D_PAPER_HANDOFF.md) for the deployed version, audit results, and report commands.
+
 The separate account uses a **$100** starting allocation, a **$10** entry cap (10%), and a **$20** realized loss limit (20%). The entry cap includes the fee reserve. The model’s stake sizing, visible depth, available buying power, and remaining loss allowance can reduce an order. Balance is the starting allocation plus closed-trade P&L, including existing paper trades. The account uses Oil D’s live WebSocket signal evaluator and allows one order attempt per interval and one unresolved position at a time.
 
 New simulated entries require a recorded pause on live entries. A pending simulated entry can be canceled when live resumes. Filled paper positions continue through their exit or official settlement.
@@ -153,7 +155,7 @@ Use the Discord commands in the bot’s configured server:
 
 | Command | What it does |
 | --- | --- |
-| `/oilpaperlivetestchannel channel:#oil-paper-live-test` | Choose where to receive paper account status, orders, fills, and closed-trade results. |
+| `/oilpaperlivetestchannel channel:#oil-paper-live-test` | Choose where to receive paper account status, skipped entries, orders, fills, exits, and closed-trade results. |
 | `/oilpaperlivetest status` | Show entry eligibility, starting budget, realized P&L, buying power, and any active position. |
 | `/oilpaperlivetest graph time:24h` | Plot closed-trade P&L and the resulting balance against the $100 baseline. |
 
@@ -163,6 +165,26 @@ sudo docker compose exec -T wti-live-worker python -m backend.wti.oil_d_paper --
 ```
 
 Add `--json` for order and fill details. The journal is stored at `/data/wti/paper-execution/paper.sqlite3` on the predictions volume. To disable this account, set `WTI_OIL_D_PAPER_ENABLED=false` in the VM’s `.secrets/wti-live.env` and follow the pause and recreate steps.
+
+The channel receives one notice per skipped entry signal and an activity summary every 15 minutes. The summary reports status, order and close counts, and the leading reasons for skipped evaluations, including quiet periods with no qualifying entries.
+
+### Scalp paper experiment
+
+`scalp-v1` adds a 40¢ entry floor, a 2¢ spread limit, a fresh two-sided book, and a 15-second WTI move in the signal's direction. It requests one contract, rounded down to the exchange increment, and models 25% of displayed depth. A position can exit at a 3¢ net profit per contract, a 6¢ adverse executable mark, or a 60-second timeout. Exit orders use the current bid levels and simulated latency. Unfilled quantities can take longer to close and use official settlement if they remain at expiry.
+
+The WTI worker saves reference samples from every successful one-second price fetch it already makes. The scalp requires a latest reference price no more than 10 seconds old. The paper worker records sampled decisions, including skips, alongside the shared tape. Use the report to review actual closes and short-horizon executable bid evidence.
+
+```bash
+docker compose exec -T wti-live-worker python -m backend.wti.oil_d_scalp_report --hours 24
+```
+
+Fresh WebSocket books wake the scalp evaluator. The paper worker starts looking for a distinct confirming book 500 ms after the signal and holds its original price cap and expiry. If no qualifying WebSocket book is available 500 ms after readiness, the worker can try one public full-depth REST request through the shared budget. Both sources must pass the same freshness checks. The report measures the first fresh book at or below the original limit, then shows paper fills per tracked signal and per order sent. Use `--probe` to include passive WebSocket availability on the tape.
+
+```bash
+docker compose exec -T wti-live-worker python -m backend.wti.oil_d_quote_coverage --hours 1 --probe
+```
+
+The `--start-scalp-baseline` option of `backend.wti.oil_d_paper` archives the previous paper ledger and establishes the $100 baseline once. It requires a stopped Oil D worker, paused live entries, and no unresolved positions on either account. The original paper journal is preserved as `paper-archive-*.sqlite3` in the same predictions volume. Start the updated WTI and Oil D workers to collect new samples.
 
 ## Pausing and updating
 

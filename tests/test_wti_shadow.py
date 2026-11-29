@@ -59,6 +59,66 @@ def test_live_stream_handle_preserves_receipt_and_invalidates_order_regressions_
     assert source.snapshot(WINDOW.slug) == (None, False)
 
 
+def test_stream_book_waiters_wake_only_for_accepted_books_and_coalesce_a_burst():
+    now = [1100]
+    source = StreamBookSource(lambda: now[0])
+    generation = source.begin(WINDOW)
+    source.set_connected(generation, True)
+
+    def publish(at, sequence):
+        now[0] = at
+        source.observe(generation, (WINDOW.slug, at, "stream", "book", book_row(at, at, sequence=sequence)))
+
+    async def exercise():
+        revision = source.book_revision()
+        waiting = asyncio.create_task(source.wait_for_book(revision, timeout=1))
+        await asyncio.sleep(0)
+        source.observe(generation, (WINDOW.slug, 1100, "stream", "gap", {}))
+        assert source.book_revision() == revision
+        publish(1100.1, 1)
+        publish(1100.2, 2)
+        assert await waiting == revision + 2
+        assert await source.wait_for_book(revision, timeout=0) == revision + 2
+
+        revision = source.book_revision()
+        source.observe(generation, (WINDOW.slug, 1100.3, "stream", "book", book_row(1100.3, 1100.2, sequence=2)))
+        assert await source.wait_for_book(revision, timeout=0) == revision
+        waiting = asyncio.create_task(source.wait_for_book(revision, timeout=1))
+        await asyncio.sleep(0)
+        await asyncio.to_thread(publish, 1100.4, 3)
+        assert await waiting == revision + 1
+
+        waiting = asyncio.create_task(source.wait_for_book(revision + 1))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        assert waiting.cancelled()
+
+    asyncio.run(exercise())
+
+
+def test_stream_book_watermark_preserves_trusted_trades_across_reconnect():
+    source = StreamBookSource(lambda: 1100)
+    generation = source.begin(WINDOW)
+    source.set_connected(generation, True)
+    source.observe(generation, (WINDOW.slug, 1100, "stream", "book", book_row(1100, 1099)))
+    assert source.latest_exchange_time(WINDOW.slug) == 1099
+    source.observe(generation, (WINDOW.slug, 1100.1, "stream", "trade", {"exchange_at": 1100}))
+    assert source.latest_exchange_time(WINDOW.slug) == 1100
+    source.observe(generation, (WINDOW.slug, 1100.2, "stream", "trade", {"exchange_at": 1400}))
+    assert source.latest_exchange_time(WINDOW.slug) == 1100
+
+    reconnected = source.begin(WINDOW)
+    source.set_connected(reconnected, True)
+    assert source.latest_exchange_time(WINDOW.slug) == 1100
+    source.observe(reconnected, (WINDOW.slug, 1100.3, "stream", "closed", {}))
+    assert source.latest_exchange_time(WINDOW.slug) == 1100.3
+    assert source.latest_exchange_time("another-slug") is None
+    source.begin(Window("wti", "next-oil", 1800, 2700, 80, "MARKET_STATUS_OPEN", .095))
+    assert source.latest_exchange_time(WINDOW.slug) is None
+    assert source.latest_exchange_time("next-oil") is None
+
+
 def test_live_stream_halt_survives_reconnect_until_new_open_book_and_expires_at_rollover():
     now = [1100]
     source = StreamBookSource(lambda: now[0])
