@@ -30,6 +30,7 @@ class StreamEvaluation:
     book: Book | None = None
     gate: str | None = None
     fair_up: float | None = None
+    fair_up_b: float | None = None  # model B (fast volatility) on the same inputs, recorded for comparison
 
 
 class OilDStreamSignals:
@@ -83,7 +84,14 @@ class OilDStreamSignals:
                 raise ValueError("Invalid fair value")
         except (ValueError, ArithmeticError):
             return StreamEvaluation(now, "model_inputs_unavailable")
+        try:
+            fair_up_b = self.model.model_b(window.price_to_beat, inputs.index_price, window.end - now,
+                                           inputs.minute_closes, book, now, window.end)
+            fair_up_b = fair_up_b if math.isfinite(fair_up_b) else None
+        except Exception:  # B is recorded for comparison only and must never block Oil D's signal
+            fair_up_b = None
         decision = signal_for_quote(window, book, now=now, fair_up=fair_up, settings=self.settings,
                                     balance=SIGNAL_BANKROLL, open_stake=0.0, today_pnl=0.0,
                                     minimum_quantity=window.minimum_quantity)
-        return StreamEvaluation(now, decision.reason, decision.intent, decision.decision, book, fair_up=fair_up)
+        return StreamEvaluation(now, decision.reason, decision.intent, decision.decision, book, fair_up=fair_up,
+                                fair_up_b=fair_up_b)

@@ -11,6 +11,7 @@ import pytest
 from backend.updown.strategy import Book, Window
 from backend.wti.oil_d_paper import ENTRY_TRANSPORT_SECONDS, OilDPaper
 from backend.wti.oil_d_quote_coverage import QuoteCoverage, report as coverage_report
+from backend.wti.oil_d_scalp import POLICIES
 from backend.wti.oil_d_scalp_data import MAX_REFERENCE_AGE, ScalpData
 from backend.wti.live_store import LiveStore, live_path
 from backend.wti.oil_d_paper_store import PAPER_ENTRY_CAP, PaperAccount, events, paper_path, report
@@ -714,3 +715,37 @@ def test_paused_live_journal_allows_paper_even_while_real_exits_are_open(tmp_pat
     live.disable(1001, "Pilot loss limit reached")
     assert live.active_trade() is not None and store.entry_gate() == (True, None)
     assert store.send(WINDOW, 1001, 1002, {"reserved_amount": ".50"})
+
+
+def test_v2_paper_worker_buys_on_fresh_reference_without_a_move_and_holds_to_settlement(tmp_path):
+    now, paid, store, create_runner, quote, _ = scenario(tmp_path)
+    runner = create_runner()
+    runner.policy = POLICIES["scalp-v2"]
+    runner.scalp_data = SimpleNamespace(
+        reference=lambda at: SimpleNamespace(index_at=at, change_15s=-0.25),  # moving against the side
+        record_decision=lambda *args, **kwargs: None,
+    )
+
+    async def exercise():
+        quote(1000, bid=.49)
+        await runner.tick()
+        assert runner.pending is not None
+        quote(runner.pending[1].ready_at, bid=.49)
+        await runner.tick()
+        payload = store.active()["payload"]
+        assert payload["strategy"] == "scalp-v2" and Decimal(str(payload["limit"])) == Decimal(".90")
+        assert payload["scalp_config"]["hold_seconds"] is None
+        quote(payload["arrival_due"], bid=.49)
+        await runner.tick()
+        assert Decimal(store.active()["payload"]["entry"]["filled_quantity"]) == 1
+        for at in (now[0] + 5, now[0] + 70, now[0] + 120):  # a v1 scalp would have sold by now
+            quote(at, bid=.60, ask=.61)
+            await runner.tick()
+        assert store.active()["state"] == "open"
+        paid[0] = Decimal(1)
+        now[0] = 1805
+        await runner.tick()
+        assert store.active() is None
+        assert store.realized() > Decimal(".45")
+
+    asyncio.run(exercise())
