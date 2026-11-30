@@ -88,7 +88,7 @@ class OilDStreamSignals:
             fair_up_b = self.model.model_b(window.price_to_beat, inputs.index_price, window.end - now,
                                            inputs.minute_closes, book, now, window.end)
             fair_up_b = fair_up_b if math.isfinite(fair_up_b) else None
-        except (ValueError, ArithmeticError):
+        except Exception:  # B is recorded for comparison only and must never block Oil D's signal
             fair_up_b = None
         decision = signal_for_quote(window, book, now=now, fair_up=fair_up, settings=self.settings,
                                     balance=SIGNAL_BANKROLL, open_stake=0.0, today_pnl=0.0,

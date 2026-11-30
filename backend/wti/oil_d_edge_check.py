@@ -216,7 +216,15 @@ def report(directory, since, as_of, *, detail=False):
                 "settled": settled, "wins": total["wins"], "pnl_per_contract_total": round(total["pnl"], 4),
                 "pnl_per_fill": round(total["pnl"] / settled, 4) if settled else None}
 
-    calibration = _calibration(samples, payouts, market)
+    def payout(contract):
+        # Scoring needs only the payout, so it never loads books for contracts without a signal.
+        slug = contract["slug"]
+        if slug not in payouts:
+            payouts[slug] = (official_payout(tape, slug, contract["start"], contract["end"], as_of)
+                             if tape.is_file() else None)
+        return payouts[slug]
+
+    calibration = _calibration(samples, payout)
     result = {"since": since, "as_of": as_of, "contracts_sampled": len({slug for _, slug, _ in samples}),
               "models": {model: {policy: summarize(totals[model][policy]) for policy in POLICIES}
                          for model in MODELS},
@@ -226,12 +234,12 @@ def report(directory, since, as_of, *, detail=False):
     return result
 
 
-def _calibration(samples, payouts, market):
+def _calibration(samples, payout_for):
     sums, counts, windows = defaultdict(lambda: ZERO), defaultdict(int), defaultdict(set)
     for _, slug, payload in samples:
         if payload.get("model_fair_up") is None:
             continue
-        _, payout = market(payload["contract"])
+        payout = payout_for(payload["contract"])
         if payout is None:
             continue
         up = (payload.get("sides") or {}).get("UP") or {}
