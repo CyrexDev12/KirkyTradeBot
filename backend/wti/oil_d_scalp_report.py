@@ -17,7 +17,7 @@ from .live_exit_policy_books import exit_timeline, load_exit_books
 from .live_exit_policy_strategy import ExitPolicy, ReplayPosition, replay_exit_policy
 from .live_timing import as_decimal, readonly
 from .oil_d_paper_store import STARTING_BUDGET, paper_path
-from .oil_d_scalp import SCALP_DEPTH_SHARE, SCALP_EXIT_LATENCY
+from .oil_d_scalp import POLICIES, SCALP_DEPTH_SHARE, SCALP_EXIT_LATENCY
 from .oil_d_scalp_data import STRATEGY_VERSION, scalp_data_path
 from .oil_d_shadow_exits import official_payout
 from .paper_execution import ZERO, PaperExecution
@@ -45,6 +45,7 @@ def _journal(path, since, as_of):
         baseline = None
         if _table(db, "paper_baseline"):
             baseline = db.execute("SELECT strategy FROM paper_baseline WHERE id=1").fetchone()
+        strategy = baseline[0] if baseline and baseline[0] in POLICIES else STRATEGY_VERSION
         start = max(since, account["started_at"])
         rows = db.execute(
             """
@@ -53,13 +54,13 @@ def _journal(path, since, as_of):
               AND json_extract(payload,'$.strategy')=?
             ORDER BY sent_at, slug
             """,
-            (start, as_of, start, as_of, STRATEGY_VERSION),
+            (start, as_of, start, as_of, strategy),
         )
         trades = [{**row, "payload": json.loads(row["payload"])} for row in rows]
     return account["started_at"], STARTING_BUDGET + Decimal(account["realized"]), baseline[0] if baseline else None, trades
 
 
-def _decisions(path, since, as_of):
+def _decisions(path, since, as_of, strategy=STRATEGY_VERSION):
     result = {"available": False, "samples": 0, "sampled_windows": 0, "candidate_windows": 0,
               "eligible_windows": 0, "reasons": {}, "account_states": {}}
     eligible = set()
@@ -75,7 +76,7 @@ def _decisions(path, since, as_of):
             SELECT slug,reason,json_extract(payload,'$.account_state') FROM decisions
             WHERE at BETWEEN ? AND ? AND strategy_version=?
             """,
-            (since, as_of, STRATEGY_VERSION),
+            (since, as_of, strategy),
         )
         for slug, reason, state in rows:
             reasons[reason] += 1
@@ -153,7 +154,8 @@ def report(directory, since, as_of):
     directory = Path(directory)
     started, balance, strategy, trades = _journal(paper_path(directory), since, as_of)
     start = max(since, started) if started is not None else since
-    decisions, eligible = _decisions(scalp_data_path(directory), start, as_of)
+    decisions, eligible = _decisions(scalp_data_path(directory), start, as_of,
+                                     strategy if strategy in POLICIES else STRATEGY_VERSION)
     attempted = {trade["slug"] for trade in trades if start <= trade["sent_at"] <= as_of}
     tape = tape_path(directory)
     outcomes, exits, legacy_missing = Counter(), Counter(), Counter()

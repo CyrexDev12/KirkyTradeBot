@@ -170,6 +170,8 @@ The channel receives one notice per skipped entry signal and an activity summary
 
 ### Scalp paper experiment
 
+The next experiment, `scalp-v2`, uses a fair-value buy limit, requires a fresh WTI price instead of a 15-second move, and holds to settlement. It adds a read-only edge check. See [Oil D scalp-v2](OIL_D_SCALP_V2.md).
+
 `scalp-v1` adds a 40¢ entry floor, a 2¢ spread limit, a fresh two-sided book, and a 15-second WTI move in the signal's direction. It requests one contract, rounded down to the exchange increment, and models 25% of displayed depth. A position can exit at a 3¢ net profit per contract, a 6¢ adverse executable mark, or a 60-second timeout. Exit orders use the current bid levels and simulated latency. Unfilled quantities can take longer to close and use official settlement if they remain at expiry.
 
 The WTI worker saves reference samples from every successful one-second price fetch it already makes. The scalp requires a latest reference price no more than 10 seconds old. The paper worker records sampled decisions, including skips, alongside the shared tape. Use the report to review actual closes and short-horizon executable bid evidence.

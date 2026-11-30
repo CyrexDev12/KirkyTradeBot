@@ -22,8 +22,7 @@ from .live_store import live_path
 from .oil_d_paper_quotes import PaperRestBook
 from .oil_d_quote_coverage import QuoteCoverage
 from .oil_d_scalp import (
-    SCALP_DEPTH_SHARE, SCALP_HOLD_SECONDS, SCALP_MAX_SPREAD, SCALP_MIN_PRICE, SCALP_QUANTITY,
-    SCALP_STOP_NET, SCALP_TARGET_NET, SCALP_VERSION, ScalpExits, scalp_entry,
+    DEFAULT_POLICY, POLICIES, SCALP_DEPTH_SHARE, SCALP_MIN_PRICE, SCALP_V1, ScalpExits, scalp_entry,
 )
 from .oil_d_scalp_data import MAX_REFERENCE_AGE, ScalpData, scalp_data_path
 from .oil_d_paper_store import PAPER_ENTRY_CAP, PAPER_LOSS_CAP, STARTING_BUDGET, ZERO, PaperAccount, paper_path, report
@@ -35,7 +34,7 @@ from .tape import Tape, tape_path
 
 
 LOG = logging.getLogger(__name__)
-SCALP_READY_DELAY_SECONDS = .5
+SCALP_READY_DELAY_SECONDS = SCALP_V1.ready_delay_seconds
 ENTRY_TRANSPORT_SECONDS = 0.15
 SCAN_SECONDS = 5.0
 ACTIVE_SECONDS = 0.25
@@ -43,16 +42,17 @@ SETTLING_SECONDS = 5.0
 HEARTBEAT_SECONDS = 5.0
 REACTIVE_SCAN_SECONDS = .2
 REST_BACKUP_SECONDS = .5
-SCALP_SAMPLE_CONFIG = {
-    "quantity": str(SCALP_QUANTITY), "minimum_ask": str(SCALP_MIN_PRICE), "maximum_spread": str(SCALP_MAX_SPREAD),
-    "depth_share": str(SCALP_DEPTH_SHARE), "hold_seconds": SCALP_HOLD_SECONDS,
-    "target_net_per_contract": str(SCALP_TARGET_NET), "stop_net_per_contract": str(SCALP_STOP_NET),
-    "ready_delay_seconds": SCALP_READY_DELAY_SECONDS,
-}
+SCALP_SAMPLE_CONFIG = SCALP_V1.config()
 
 
 def _amount(value):
     return Decimal(str(value))
+
+
+def _reference_at(inputs, reference):
+    """The older of the model's WTI input and the scalp reference: the decision is only as fresh as both."""
+    times = [value.index_at for value in (inputs, reference) if value is not None]
+    return min(times) if len(times) == 2 else None
 
 
 async def _timed_lookup(read):
@@ -63,8 +63,9 @@ async def _timed_lookup(read):
 
 class OilDPaper:
     def __init__(self, directory, store, snapshot, settlement, clock=time.time, *, scalp_data=None,
-                 quote_feed=None, quote_watermark=None, coverage=None):
+                 quote_feed=None, quote_watermark=None, coverage=None, policy=SCALP_V1):
         self.store, self.snapshot, self.settlement, self.clock = store, snapshot, settlement, clock
+        self.policy = policy
         self.signal_source = OilDStreamSignals(directory, snapshot, clock)
         self.exit_books = LiveBooks(tape_path(directory), None, clock, stream_snapshot=snapshot)
         self.pending = None
@@ -149,7 +150,8 @@ class OilDPaper:
         if intent is not None:
             if self.scalp_data is not None:
                 # Start confirmation sooner without extending or moving the original expiry.
-                intent = replace(intent, ready_at=min(intent.ready_at, intent.signal_at + SCALP_READY_DELAY_SECONDS))
+                intent = replace(intent, ready_at=min(intent.ready_at,
+                                                      intent.signal_at + self.policy.ready_delay_seconds))
             self.pending = window, intent
             self.last_rejection = None
             self.delay = TAPE_POLL_INTERVAL
@@ -187,7 +189,8 @@ class OilDPaper:
         intent, reason = None, evaluation.reason
         if evaluation.intent is not None:
             decision = scalp_entry(window, evaluation.intent, book, now=evaluation.at,
-                                   reference_move=reference.change_15s if reference else None)
+                                   reference_move=reference.change_15s if reference else None,
+                                   policy=self.policy, reference_at=_reference_at(inputs, reference))
             intent, reason = decision.intent, decision.reason
         if not blocked and window is not None and await asyncio.to_thread(self.store.used, window.start):
             blocked = "window_already_attempted"
@@ -195,7 +198,7 @@ class OilDPaper:
             try:
                 await asyncio.to_thread(self.scalp_data.record_decision, evaluation.at, window, book, evaluation,
                                         reference, reason, state=blocked or "flat", inputs=inputs,
-                                        config=SCALP_SAMPLE_CONFIG, lookup_timing=lookup_timing)
+                                        config=self.policy.config(), lookup_timing=lookup_timing)
                 self.telemetry_error = False
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 if not self.telemetry_error:
@@ -318,16 +321,20 @@ class OilDPaper:
                     await self.finish_entry("market_not_open")
                     return
                 if book is None:
-                    if reference is None or reference.change_15s is None:
+                    if self.policy.require_move and (reference is None or reference.change_15s is None):
                         self.last_rejection = "scalp_reference_move_missing"
+                    elif not self.policy.require_move and reference is None:
+                        self.last_rejection = "scalp_reference_stale"
                     return
             else:
                 book, halted = self.snapshot(window.slug)
             allowed = scalp_entry(window, intent, book, now=now,
-                                  reference_move=reference.change_15s if reference else None)
+                                  reference_move=reference.change_15s if reference else None,
+                                  policy=self.policy, reference_at=_reference_at(inputs, reference))
             if halted or allowed.intent is None:
                 reason = "market_not_open" if halted else allowed.reason
-                if use_quote_feed and (reason == "scalp_reference_move_missing" or reason.startswith(
+                if use_quote_feed and (reason in ("scalp_reference_move_missing", "scalp_reference_stale")
+                                       or reason.startswith(
                         ("scalp_ask", "scalp_price", "scalp_spread", "scalp_insufficient", "scalp_two_sided",
                          "scalp_round_trip", "scalp_target"))):
                     self.last_rejection = reason
@@ -359,8 +366,9 @@ class OilDPaper:
                    "fee_coefficient": intent.theta, "take_profit_fraction": settings.take_profit_target or .5,
                    "stop_loss_fraction": settings.stop_loss or .5, "arrival_due": now + ENTRY_TRANSPORT_SECONDS}
         if self.scalp_data is not None:
-            payload.update(strategy=SCALP_VERSION, wti_move_15s=reference.change_15s,
-                           scalp_config=SCALP_SAMPLE_CONFIG)
+            payload.update(strategy=self.policy.version,
+                           wti_move_15s=reference.change_15s if reference is not None else None,
+                           scalp_config=self.policy.config())
         sent = await asyncio.to_thread(self.store.send, window, intent.signal_at, now, payload)
         if sent:
             self.sent = window.slug
@@ -382,7 +390,7 @@ class OilDPaper:
         book, halted = self.snapshot(trade["slug"])
         rest, self.order_rest = self.order_rest, None
         now = self.clock()
-        scalp = data.get("strategy") == SCALP_VERSION
+        scalp = data.get("strategy") in POLICIES
         source = "stream"
         if scalp and rest is not None:
             if rest.halted:
@@ -423,7 +431,8 @@ class OilDPaper:
     def restore_exits(trade):
         data = trade["payload"]
         entry = data["entry"]
-        scalp = data.get("strategy") == SCALP_VERSION
+        policy = POLICIES.get(data.get("strategy"))
+        scalp = policy is not None
         engine = PaperExecution(state=data["execution"], depth_share=SCALP_DEPTH_SHARE if scalp else Decimal(1))
         terms = dict(side=data["side"], quantity=_amount(entry["filled_quantity"]),
                      entry_price=_amount(entry["average_price"]), entry_at=entry["arrival_at"],
@@ -431,7 +440,8 @@ class OilDPaper:
                      price_tick=_amount(data["price_tick"]), fee_coefficient=_amount(data["fee_coefficient"]),
                      state=data.get("exit_state"))
         if scalp:
-            return ScalpExits(engine, **terms, entry_cost=_amount(entry["gross"]) + _amount(entry["fee"]))
+            return ScalpExits(engine, **terms, entry_cost=_amount(entry["gross"]) + _amount(entry["fee"]),
+                              policy=policy)
         return PaperExits(engine, **terms, take_profit_fraction=_amount(data["take_profit_fraction"]),
                           stop_loss_fraction=_amount(data["stop_loss_fraction"]))
 
@@ -516,12 +526,14 @@ async def run_oil_d_paper(directory, stop, snapshot, *, live_journal, book_updat
                         store = await asyncio.to_thread(PaperAccount, paper_path(directory), time.time(),
                                                         live_journal=live_journal)
                         strategy = await asyncio.to_thread(store.strategy)
-                        scalp_data = (await asyncio.to_thread(ScalpData, directory)) if strategy == SCALP_VERSION else None
+                        policy = POLICIES.get(strategy)
+                        scalp_data = ((await asyncio.to_thread(ScalpData, directory, policy.version))
+                                      if policy is not None else None)
                         coverage = (await asyncio.to_thread(QuoteCoverage, directory)) if scalp_data is not None else None
                         account = OilDPaper(directory, store, snapshot, settlement, scalp_data=scalp_data,
                                             quote_feed=quote_feed if scalp_data is not None else None,
                                             quote_watermark=book_updates.latest_exchange_time if book_updates else None,
-                                            coverage=coverage)
+                                            coverage=coverage, policy=policy or SCALP_V1)
                     await account.tick(book_changed=revision is not None and revision != last_revision)
                     last_revision = revision
                     delay, last_error = account.delay, None
@@ -560,7 +572,9 @@ def main():
     parser.add_argument("--journal", type=Path, default=paper_path(WTI.directory()))
     parser.add_argument("--json", action="store_true", help="include all orders and transitions in the period")
     parser.add_argument("--start-scalp-baseline", action="store_true",
-                        help="archive the paper ledger and start scalp-v1 while the worker is stopped")
+                        help="archive the paper ledger and start --strategy while the worker is stopped")
+    parser.add_argument("--strategy", choices=sorted(POLICIES), default=DEFAULT_POLICY.version,
+                        help=f"paper experiment for --start-scalp-baseline (default {DEFAULT_POLICY.version})")
     args = parser.parse_args()
     if args.hours < 1:
         parser.error("--hours must be positive")
@@ -578,8 +592,8 @@ def main():
             except BlockingIOError:
                 parser.error("stop the Oil D worker before starting a new paper baseline")
             store = PaperAccount(args.journal, now, live_journal=live)
-            archive, started = store.start_baseline(SCALP_VERSION, now)
-        print(f"{SCALP_VERSION} {'started with $100.00' if started else 'already started'} | archive {archive.name}")
+            archive, started = store.start_baseline(args.strategy, now)
+        print(f"{args.strategy} {'started with $100.00' if started else 'already started'} | archive {archive.name}")
         return
     result = report(args.journal, now - args.hours * 3600, now, detail=args.json)
     if args.json:

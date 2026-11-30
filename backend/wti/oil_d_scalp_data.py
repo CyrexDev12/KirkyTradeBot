@@ -57,7 +57,8 @@ def _side_evidence(book, side, fair_up, theta):
 class ScalpData:
     """Join research observations to the WTI tape without copying its books."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, version=STRATEGY_VERSION):
+        self.version = version
         self.path = scalp_data_path(Path(directory))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
@@ -135,6 +136,7 @@ class ScalpData:
             "model_reason": evaluation.reason if evaluation is not None else None,
             "model_gate": evaluation.gate if evaluation is not None else None,
             "model_fair_up": fair_up,
+            "model_fair_up_b": getattr(evaluation, "fair_up_b", None) if evaluation is not None else None,
             "signal_side": intent.side if intent is not None else None,
             "signal_at": intent.signal_at if intent is not None else None,
             "book": {"source": "stream", "received_at": book.at, "exchange_at": book.exchange_at,
@@ -145,4 +147,4 @@ class ScalpData:
         encoded = json.dumps(payload, default=_encode, allow_nan=False, separators=(",", ":"))
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO decisions(at,slug,strategy_version,reason,payload) VALUES(?,?,?,?,?)",
-                       (at, slug, STRATEGY_VERSION, reason, encoded))
+                       (at, slug, self.version, reason, encoded))
