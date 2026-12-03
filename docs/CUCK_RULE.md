@@ -44,3 +44,11 @@ The live desk reads the oil price a few seconds late, so it sits between the fir
 ## Going live
 
 This change is paper only. The real-money pilot (`wti-live-worker`) still runs the 15-minute Oil D scalp, which has no edge, so keep it off (`/oil-live off`). Real-money trading on the cuck rule is a separate change to the live worker. Gate it on at least three trading days of positive paper results, with $1 entries and a $5 loss limit.
+
+## The cuck chair: `/sendtocuckchair`
+
+`/sendtocuckchair` benches every bot except oil: NFL, BTC spot, crypto Up/Down, gold and natural gas. Only Administrators in the configured server can use it.
+
+A benched bot stops opening new trades. Its open positions keep being managed, exited and settled, so nothing is stranded. Oil keeps trading, which covers the cuck rule, the other oil models and the oil live pilot. `/sendtocuckchair release:True` lifts the benches the chair set. A bot that was already paused for another reason, such as `/paper-pause` on NFL, stays paused.
+
+How it works: NFL uses its existing engine pause. The other bots read a shared halt file at `data/control/halts.json` before each new entry. The bot calls `POST /api/control/cuckchair` with the paper operator token, and `GET /api/control` shows what is benched.

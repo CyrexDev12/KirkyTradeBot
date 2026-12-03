@@ -16,6 +16,7 @@ import time
 
 import httpx
 
+from ..control import halted
 from ..trading.venue import BASE, ReadOnlyVenueClient
 from .feed import Feed, FeedError, closing_minute_average
 from .model import fair_value, sigma_per_second
@@ -48,12 +49,16 @@ class Worker:
     * ``gate(product, window, now)`` returns a reason to hold off new entries (scheduled news,
       a contract roll, a price shock), or None;
     * ``pre_exit(trade, book, now, fair_up)`` returns a sale (like ``early_exit``) to get out of
-      an open bet ahead of scheduled news, or None.
+      an open bet ahead of scheduled news, or None;
+    * ``halt_key`` names the desk in the shared halt file (``backend.control``); while it is halted
+      no new entries open, and open bets are still managed and settled.
     """
 
     def __init__(self, store: Store, feed: Feed, settings: Settings = SETTINGS, clock=time.time,
-                 fair_fn=None, gate=None, pre_exit=None, tag: dict | None = None, on_intent=None):
+                 fair_fn=None, gate=None, pre_exit=None, tag: dict | None = None, on_intent=None,
+                 halt_key: str | None = None):
         self.store, self.feed, self.settings, self.clock = store, feed, settings, clock
+        self.halt_key = halt_key
         self.fair_fn, self.gate, self.pre_exit, self.tag = fair_fn, gate, pre_exit, tag or {}
         self.on_intent = on_intent
         self.products = {p.key: p for p in settings.products}
@@ -172,7 +177,7 @@ class Worker:
         decision = evaluate(window, available, now, index_price, sigma, avg, coinbase, snap["balance"],
                             snap["open_stake"], snap["today_pnl"], held, self.settings, p_up=p_up,
                             cross_check=bool(product.coinbase))
-        held_off = self.gate(product, window, now) if self.gate else None
+        held_off = halted(self.halt_key) or (self.gate(product, window, now) if self.gate else None)
         if held_off and decision.action == "BUY":
             decision.action, decision.reason = "SKIP", held_off
         self.store.observe(key, start, now, seconds_left=window.end - now, index_price=index_price,
@@ -227,7 +232,7 @@ class Worker:
             available = self.store.execution_book(window.slug, book)
             if available is None:
                 raise FeedError("execution book arrived out of order")
-            held_off = self.gate(product, window, now) if self.gate else None
+            held_off = halted(self.halt_key) or (self.gate(product, window, now) if self.gate else None)
             snap = self.store.snapshot(now)
             if held_off:
                 reason = held_off
@@ -370,7 +375,8 @@ class Worker:
                 self._checked.pop((key, start), None)
 
 
-async def serve(directory: Path | None = None, settings: Settings = SETTINGS, name: str = "Up/Down"):
+async def serve(directory: Path | None = None, settings: Settings = SETTINGS, name: str = "Up/Down",
+                halt_key: str = "updown"):
     directory = directory or data_directory()
     store = Store(directory / "paper.sqlite3")
     path = directory / "health.json"
@@ -383,7 +389,7 @@ async def serve(directory: Path | None = None, settings: Settings = SETTINGS, na
     headers = {"User-Agent": "nfl-fair-value-paper/1"}
     async with httpx.AsyncClient(base_url=BASE, timeout=10, headers=headers) as pm, \
             httpx.AsyncClient(timeout=8, headers=headers) as cb:
-        worker = Worker(store, Feed(ReadOnlyVenueClient(pm, min_interval=0.2), cb), settings)
+        worker = Worker(store, Feed(ReadOnlyVenueClient(pm, min_interval=0.2), cb), settings, halt_key=halt_key)
         while not stop.is_set():
             try:
                 await worker.tick()

@@ -23,6 +23,7 @@ from .tracker import ChiefPublisher, register_chief_commands
 from .oil import GAS, EnergyPublisher, OilPublisher, register_gas_commands, register_oil_commands
 from .oil_live import OilLivePermissionRequired, OilLivePublisher, register_oil_live_commands
 from .oil_paper_test import OilPaperTestPublisher, register_oil_paper_test_commands
+from .cuck_chair import register_cuck_chair_command
 from .scheduler import AlertScheduler, utcnow
 from .storage import Store
 
@@ -123,6 +124,7 @@ class NFLBot(discord.Client):
         register_oil_live_commands(self)
         register_oil_paper_test_commands(self)
         register_gas_commands(self)
+        register_cuck_chair_command(self)
 
     async def setup_hook(self):
         if self.guild_id:

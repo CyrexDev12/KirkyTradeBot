@@ -155,7 +155,7 @@ class Desk:
             self.workers[model_id] = Worker(store, self.feed, commodity.model_settings(model_id, self.settings),
                                             clock=clock,
                                             fair_fn=self.modelset.fair_fn(model_id), gate=self.rules.gate,
-                                            pre_exit=self.rules.pre_exit,
+                                            pre_exit=self.rules.pre_exit, halt_key=commodity.short.lower(),
                                             on_intent=partial(capture.intent, model_id) if capture else None,
                                             tag={"model": model_id, "model_name": MODEL_INFO[model_id][0],
                                                  "commodity": commodity.key})
