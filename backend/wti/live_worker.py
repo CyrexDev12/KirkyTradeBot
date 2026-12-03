@@ -22,7 +22,12 @@ from ..trading.request_budget import RequestBudget
 from ..trading.venue import BASE, PublicRequestDeadline, ReadOnlyVenueClient, public_request_scope
 from ..updown.feed import Feed, FeedError
 from ..updown.model import taker_fee
+from . import Rules
 from .commodity import WTI
+from .cuck import CUCK_SOURCE, HOUR, cuck_settings, cuck_signal, in_cuck_window
+from .events import Calendar
+from .models import ModelSet
+from .oil_d_shadow_inputs import read_shadow_inputs
 from .live_books import ENTRY_EXCHANGE_MAX_AGE, EXIT_BUFFER, SIGNAL_TTL, SUBMISSION_BUFFER, LiveBooks, usable
 from .live_store import PILOT_LOSS_LIMIT, PILOT_LOSS_PAUSE, LiveStore, live_path
 from .live_venue import AmbiguousOrder, LiveVenue, PublicMarketUnavailable, TERMINAL_STATES, VenueError
@@ -43,6 +48,7 @@ RETRY_INTERVAL = 8.0
 PREFETCH_TIMEOUT = 3.0
 STREAM_MODE = "stream_end_to_end"
 STREAM_SCAN_INTERVAL = 5.0
+CUCK_SCAN_INTERVAL = 2.0
 
 
 def decimal(value):
@@ -206,6 +212,18 @@ class Pilot:
         self.stream_check = None
         self.entry_markets = EntryMarkets(venue, clock)
         self.product = next(p for p in self.settings.products if p.key == "wti-15m")
+        # The cuck rule: Oil D's hourly leg (backend/wti/cuck.py). Hourly books come over REST.
+        self.cuck_enabled = os.getenv("WTI_LIVE_CUCK", "true").strip().lower() == "true"
+        self.fifteen_enabled = os.getenv("WTI_LIVE_15M", "true").strip().lower() == "true"
+        self.cuck_settings = cuck_settings(self.settings)
+        self.cuck_product = self.cuck_settings.products[0]
+        self.cuck_books = LiveBooks(self.tape, feed, clock)
+        calendar = Calendar(directory / "events.json", WTI.recurring, WTI.jumps)
+        self.cuck_model = ModelSet(calendar, None)
+        self.cuck_rules = Rules.for_commodity(WTI, calendar, None)
+        self.cuck_windows = {}
+        self.cuck_scan_at = float("-inf")
+        self.cuck_check = None
         self.started = clock()
         self.balance_at = float("-inf")
         self.comparison_at = float("-inf")
@@ -217,8 +235,13 @@ class Pilot:
     def pilot_budget(self):
         return min(self.amount, decimal(self.pilot_run["starting_budget"])) if self.pilot_run is not None else self.amount
 
+    def product_for(self, start, end):
+        return self.cuck_product if end - start == HOUR else self.product
+
     def status(self, state, message, **fields):
         self.report = {"state": state, "message": message, "model": "D", "market": "wti-15m",
+                       "cuck_rule": "on (hourly leg)" if self.cuck_enabled else "off",
+                       "fifteen_minute_leg": "on" if self.fifteen_enabled else "off",
                        "book_mode": self.book_mode,
                        "signal_source": "stream" if self.stream_signals is not None else "paper",
                        "pilot_budget": str(self.pilot_budget), "entry_cap": str(MAX_ENTRY), "loss_cap": str(MAX_LOSS),
@@ -253,9 +276,13 @@ class Pilot:
             self.store.disable(now, PILOT_LOSS_PAUSE)
             self.status("paused", "The pilot loss limit stopped new entries.")
         else:
-            self.status("waiting", "Waiting for a fresh Oil D 15-minute entry signal.")
+            self.status("waiting", "Waiting for a fresh Oil D 15-minute entry signal or a cuck rule hourly entry.")
             used_windows = {trade["window_start"] for trade in trades}
-            if self.stream_signals is not None:
+            if self.cuck_enabled and self.stream_pending is None and await self.scan_cuck_entry(used_windows, risk_total):
+                pass
+            elif not self.fifteen_enabled:
+                self.stream_pending = None
+            elif self.stream_signals is not None:
                 await self.scan_stream_entry(used_windows, risk_total)
                 self.report["stream_signal_check"] = self.stream_check
             else:
@@ -316,6 +343,53 @@ class Pilot:
         if result.intent is not None:
             self.stream_pending = (window, result.intent)
 
+    async def scan_cuck_entry(self, used_windows, net_pnl):
+        """Check the hourly market in its last minutes; return True when an entry was attempted."""
+        now = self.clock()
+        start = int(now // HOUR) * HOUR
+        if not in_cuck_window(start, start + HOUR, now, self.cuck_settings):
+            self.cuck_check = "Outside the last minutes of the hour."
+            return False
+        self.report["cuck_check"] = self.cuck_check
+        if now < self.cuck_scan_at:
+            return False
+        self.cuck_scan_at = now + CUCK_SCAN_INTERVAL
+        if start in used_windows:
+            self.cuck_check = "This hour's start already has a live trade."
+            return False
+        try:
+            window = self.cuck_windows.get(start)
+            if window is None:
+                window = await self.feed.window(self.cuck_product, start)
+                self.cuck_windows = {start: window}
+            book = await self.feed.book(window.slug)
+        except Exception as exc:  # the hourly leg must never stop the pilot or its 15-minute entries
+            if not isinstance(exc, (FeedError, httpx.HTTPError, PublicRequestDeadline, TimeoutError)):
+                LOG.warning("Cuck rule hourly market check failed", exc_info=True)
+            self.cuck_check = f"Hourly market unavailable ({type(exc).__name__})."
+            return False
+        now = self.clock()
+        if not usable(book, now, exchange_max_age=ENTRY_EXCHANGE_MAX_AGE):
+            self.cuck_check = "The hourly order book was not fresh."
+            return False
+        inputs = await asyncio.to_thread(read_shadow_inputs, self.directory)
+        hold = (self.cuck_rules.entry_hold(window, now, shock=inputs.last_shock_at, roll=inputs.last_roll_at)
+                if inputs is not None else None)
+        signal, reason = cuck_signal(window, book, inputs, now, settings=self.cuck_settings, model=self.cuck_model,
+                                     hold=hold)
+        self.cuck_check = reason
+        self.report["cuck_check"] = reason
+        if signal is None:
+            return False
+        payload = {"action": "buy", "signal_source": CUCK_SOURCE, "strategy": "cuck rule", "side": signal.side,
+                   "limit": str(signal.limit), "quantity": "1000", "budget": str(MAX_ENTRY),
+                   "theta": str(signal.theta), "fair_up": signal.fair_up, "edge_after_fee": signal.edge,
+                   "signal_ask": signal.ask, "min_edge": str(self.cuck_settings.min_edge), "ready_at": now,
+                   "deadline": window.end - self.cuck_settings.entry_before_end_seconds,
+                   "signal_price_to_beat": window.price_to_beat, "signal_book_exchange_at": book.exchange_at}
+        await self.enter((window.slug, window.start, window.end, now, payload), net_pnl)
+        return True
+
     def buy_signals(self):
         now = self.clock()
         return signals(self.tape, max(self.started, now - SIGNAL_TTL - 2), now, "buy")
@@ -360,11 +434,14 @@ class Pilot:
 
     async def enter(self, candidate, net_pnl, *, stream_intent=None):
         slug, start, end, at, payload = candidate
-        if ((self.stream_signals is not None) != (stream_intent is not None)
+        cuck = payload.get("signal_source") == CUCK_SOURCE
+        if ((not cuck and (self.stream_signals is not None) != (stream_intent is not None))
+                or (cuck and stream_intent is not None)
                 or not self.entry_is_current(payload, end) or payload.get("side") not in ("UP", "DOWN")):
             return False
-        if end - start != 900 or not self.store.enabled():
+        if end - start != (HOUR if cuck else 900) or not self.store.enabled():
             return False
+        books = self.cuck_books if cuck else self.books
         signal_id = self.store.record_signal(slug, start, end, at, {**payload,
             "live_entry_check": "The signal expired before the live entry checks finished."})
         ready_at = float(payload["ready_at"])
@@ -402,8 +479,8 @@ class Pilot:
         async def find_book():
             timing["book_search_started_at"] = self.clock()
             try:
-                return await self.books.entry_book(slug, ready_at, deadline, observe, can_select=sizing_ready.done,
-                                                   assess=lambda book: sizing_ready.result()(book))
+                return await books.entry_book(slug, ready_at, deadline, observe, can_select=sizing_ready.done,
+                                              assess=lambda book: sizing_ready.result()(book))
             finally:
                 timing["book_search_finished_at"] = self.clock()
 
@@ -411,7 +488,7 @@ class Pilot:
             quote_task = asyncio.create_task(find_book())
         try:
             return await self.finish_entry(candidate, net_pnl, signal_id, timing, quote_task, sizing_ready, observe,
-                                           stream_intent=stream_intent)
+                                           stream_intent=stream_intent, books=books)
         finally:
             quote_task.cancel()
             await asyncio.gather(quote_task, return_exceptions=True)
@@ -423,7 +500,8 @@ class Pilot:
                 LOG.warning("Could not save Oil D entry timing", exc_info=True)
 
     async def finish_entry(self, candidate, net_pnl, signal_id, timing, quote_task, sizing_ready, observe, *,
-                           stream_intent=None):
+                           stream_intent=None, books=None):
+        books = books or self.books
         slug, _, end, at, payload = candidate
         ready_at, deadline = timing["ready_at"], timing["deadline"]
 
@@ -530,12 +608,14 @@ class Pilot:
                                signal_at=at, fee_per_contract=str(fee_per_contract))
         if stream_intent is not None:
             request.update(signal_source="stream", quote_source="stream")
+        elif payload.get("signal_source") == CUCK_SOURCE:
+            request.update(signal_source=CUCK_SOURCE, quote_source="rest", hold_to_settlement=True)
         order = self.store.claim_entry(signal_id, uuid4().hex, self.clock(), request)
         if not order or not self.store.authorize_entry(order["id"], self.clock()):
             return skip("entry_not_authorized", "The live entry was no longer authorized.")
 
-        final_book = self.books.entry_snapshot(slug, ready_at, lambda event: observe(event, "pre_submit"),
-                                               assess=assess)
+        final_book = books.entry_snapshot(slug, ready_at, lambda event: observe(event, "pre_submit"),
+                                          assess=assess)
         checked = self.clock()
         timing["decision_at"] = checked
         final_quantity = ZERO
@@ -563,7 +643,9 @@ class Pilot:
             raise
         timing.update(outcome="submitted", acknowledged=bool(saved["venue_id"]), order_state=saved["state"],
                       acknowledged_at=saved["updated_at"], filled=saved["payload"].get("filled"))
-        self.status("working", "An Oil D entry was submitted. Checking exchange fills.")
+        self.status("working", "A cuck rule hourly entry was submitted. Checking exchange fills."
+                    if payload.get("signal_source") == CUCK_SOURCE else
+                    "An Oil D entry was submitted. Checking exchange fills.")
         return True
 
     def request(self, slug, side, action, quantity, price, expires_at=None, **extra):
@@ -684,7 +766,8 @@ class Pilot:
                 await self.cancel(pending)
                 return
             if remaining:
-                settlement = await self.feed.settlement(self.product, trade["window_start"])
+                settlement = await self.feed.settlement(self.product_for(trade["window_start"], end),
+                                                        trade["window_start"])
                 if settlement is None or settlement.slug != slug:
                     self.status("settling", "Market closed. Waiting for the official payout.")
                     return
@@ -698,6 +781,17 @@ class Pilot:
                 await self.cancel(pending)
             else:
                 self.close(trade, entry, exits, ZERO, exits[-1]["kind"])
+            return
+        if entry["request"].get("hold_to_settlement"):
+            # The cuck rule holds to official settlement: no take-profit and no stop.
+            if pending:
+                await self.cancel(pending)
+                return
+            self.status("position", "Holding the cuck rule position to settlement.",
+                        exposure=str(self.gross(entry)), position={
+                            "slug": slug, "side": entry["request"]["side"], "quantity": str(remaining),
+                            "average_price": str(decimal(entry["payload"]["average_price"])), "strategy": "cuck rule",
+                            "take_profit": None, "stop": None})
             return
         await self.manage_exits(trade, entry, exits, pending, remaining)
 

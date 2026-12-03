@@ -31,8 +31,9 @@ class Commodity:
         return Settings.from_env(prefix=self.env)
 
     def model_settings(self, model_id: str, base: Settings | None = None, env=None) -> Settings:
-        """A model's own settings. Every model shares the desk's, except the cuck rule, which trades
-        only hourly windows in their last minutes, needs a large edge, and holds to settlement."""
+        """A model's own settings. Every model shares the desk's, except the cuck rule (Oil D's hourly
+        leg in the live pilot, or an opt-in paper account via ``WTI_MODELS=...,CUCK``), which trades only
+        hourly windows in their last minutes, needs a large edge, and holds to settlement."""
         from .models import CUCK, CUCK_DEFAULTS
         base = base or self.settings()
         if model_id.upper() != CUCK:
@@ -63,9 +64,7 @@ class Commodity:
         return f"${value:,.{self.decimals}f}"
 
 
-# The cuck rule (docs/CUCK_RULE.md) was found and validated on WTI, so it runs on crude only and leads the oil desk.
-WTI = Commodity("wti", "WTI crude", "Oil", "🛢️", "WTI", "oil", "wti", WTI_RECURRING,
-                default_models="A,B,C,D,E,CUCK", default_lead="CUCK")
+WTI = Commodity("wti", "WTI crude", "Oil", "🛢️", "WTI", "oil", "wti", WTI_RECURRING)
 NATGAS = Commodity("natgas", "Natural gas", "Gas", "🔥", "NATGAS", "gas", "natgas", NATGAS_RECURRING,
                    jumps=NATGAS_JUMP, roll_jump=0.015, expiry=ng_last_trade, decimals=4)
 COMMODITIES = {c.key: c for c in (WTI, NATGAS)}

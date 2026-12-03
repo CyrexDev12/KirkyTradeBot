@@ -381,8 +381,8 @@ def test_api_leaderboard_info_and_model_routes(tmp_path, monkeypatch):
     app.include_router(api.router)
     client = TestClient(app)
     board = client.get("/api/wti/models").json()
-    assert [m["model"] for m in board["models"]] and board["lead_model"] == "CUCK"
-    assert {m["model"] for m in board["models"]} == set("ABCDE") | {"CUCK"}
+    assert [m["model"] for m in board["models"]] and board["lead_model"] == "E"
+    assert {m["model"] for m in board["models"]} == set("ABCDE")
     assert all(m["balance"] == 100 for m in board["models"])
     info = client.get("/api/wti/info").json()
     assert info["front_month"]["contract"] and isinstance(info["upcoming"], list)
@@ -463,8 +463,7 @@ def test_chief_tracks_each_oil_model(tmp_path, monkeypatch):
     from backend.updown import api as updown_api
     updown_api._store.cache_clear()
     ids = [c[0] for c in tracker.COLLECTORS]
-    assert ids[-11:] == ["oil-A", "oil-B", "oil-C", "oil-D", "oil-E", "oil-CUCK",
-                         "gas-A", "gas-B", "gas-C", "gas-D", "gas-E"]
+    assert ids[-10:] == ["oil-A", "oil-B", "oil-C", "oil-D", "oil-E", "gas-A", "gas-B", "gas-C", "gas-D", "gas-E"]
     (tmp_path / "wti").mkdir()
     (tmp_path / "wti" / "health.json").write_text(json.dumps({
         "last_heartbeat": datetime.now(timezone.utc).isoformat(), "errors": {"B:wti-15m": "boom", "watch": "x"}}))
@@ -497,8 +496,7 @@ def test_cuck_rule_settings_are_its_own_and_configurable():
     assert (tuned.min_edge, tuned.entry_after_seconds) == (0.15, 3000)
     with pytest.raises(ValueError):
         WTI.model_settings("CUCK", base, env={"WTI_CUCK_LAST_SECONDS": "10"})
-    assert WTI.models()[-1] == "CUCK" and WTI.lead() == "CUCK"
-    assert "CUCK" not in NATGAS.models() and NATGAS.lead() == "E"
+    assert "CUCK" not in WTI.models() and WTI.lead() == "E"  # the rule lives in Oil D's live pilot
 
 
 def test_cuck_rule_trades_only_late_in_the_hour_with_a_big_edge_and_holds(tmp_path):

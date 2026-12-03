@@ -85,7 +85,12 @@ def status_card(data, channel_id):
         for key, label in (("average_price", "avg entry"), ("take_profit", "take-profit limit"), ("stop", "stop trigger")):
             if position.get(key) is not None:
                 details.append(f"{label} {price_text(position[key])}")
+        if position.get("strategy") == "cuck rule":
+            details.append("cuck rule · hourly · held to settlement")
         fields.append(("Open position", " · ".join(details)))
+    if data.get("cuck_rule"):
+        check = f" · {data['cuck_check']}" if data.get("cuck_check") else ""
+        fields.append(("Cuck rule", f"{data['cuck_rule']}{check}"))
     return {"title": "🔴 Oil D live status", "footer": FOOTER, "description": message, "fields": fields}
 
 

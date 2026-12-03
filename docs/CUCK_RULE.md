@@ -1,6 +1,8 @@
 # The cuck rule (oil)
 
-The cuck rule is a WTI crude paper account on the oil desk. Its model id is `CUCK`, it has its own $100, and it leads the `/oil` Discord channel. It is the only oil strategy that has made money after fees on Polymarket's real prices, and it held up on data it was not tuned on.
+The cuck rule is **Oil D's hourly leg in the live pilot** (`wti-live-worker`, `/oil-live`). It is the only oil strategy that has made money after fees on Polymarket's real prices, and it held up on data it was not tuned on.
+
+Oil D's 15-minute strategy is unchanged. The cuck rule *adds* entries on the WTI hourly market, which Oil D did not trade before. Both legs share the pilot's limits: one open position at a time, $1 maximum per entry, and the pilot loss limit. The code is in `backend/wti/cuck.py` and `Pilot.scan_cuck_entry`.
 
 ## The rule
 
@@ -9,9 +11,10 @@ The cuck rule is a WTI crude paper account on the oil desk. Its model id is `CUC
 * **Buy the side where Oil D's fair value (the market blend) beats the ask by 11¢ or more after the entry fee.** That is 10¢ of edge plus 1¢ allowed for slippage.
 * **Asks between 10¢ and 90¢.**
 * **Hold to official settlement.** There is no take-profit bracket and no stop. The desk still sells early if the market bids more than the model's value plus 1¢, after the fee.
-* **Sizing and risk follow the desk's shared settings:** quarter-Kelly, 5% maximum stake, daily loss limit. The usual news and price-shock entry holds apply.
+* **Sizing and risk follow the live pilot's limits:** $1 maximum per entry and the pilot loss limit. The same news and price-shock entry holds as Oil D's 15-minute entries apply.
+* **Execution:** an immediate-or-cancel buy at the fair-value limit, using a fresh REST order book. Each hour is checked about every 2 seconds during its last 12 minutes.
 
-Each setting can be changed in `.env`: `WTI_CUCK_MIN_EDGE` (0.11), `WTI_CUCK_LAST_SECONDS` (720), `WTI_CUCK_STOP_BEFORE_END` (30), `WTI_CUCK_PRICE_RANGE` (0.10-0.90). The account runs by default because `WTI_MODELS` defaults to `A,B,C,D,E,CUCK`. Natural gas does not run it, because it was not tested there.
+Each setting can be changed in `.env`: `WTI_CUCK_MIN_EDGE` (0.11), `WTI_CUCK_LAST_SECONDS` (720), `WTI_CUCK_STOP_BEFORE_END` (30), `WTI_CUCK_PRICE_RANGE` (0.10-0.90). `WTI_LIVE_CUCK=false` turns the hourly leg off. An optional paper account runs the same rule on the oil desk: add `CUCK` to `WTI_MODELS`.
 
 ## Why
 
@@ -41,9 +44,13 @@ The live desk reads the oil price a few seconds late, so it sits between the fir
   python scripts/cuck_backtest.py --start 2026-11-23 --end 2026-12-10 --lag 60 --cache data/cuck-history.json
   ```
 
-## Going live
+## Live
 
-This change is paper only. The real-money pilot (`wti-live-worker`) still runs the 15-minute Oil D scalp, which has no edge, so keep it off (`/oil-live off`). Real-money trading on the cuck rule is a separate change to the live worker. Gate it on at least three trading days of positive paper results, with $1 entries and a $5 loss limit.
+The hourly leg trades whenever the live pilot's entries are on. It is on by default (`WTI_LIVE_CUCK=true`). It shares the pilot's single open position, so a 15-minute Oil D trade that is still open blocks a cuck entry, and a cuck position blocks 15-minute entries until it settles. An hour whose start already has a live trade is skipped.
+
+`/oil-live status` shows a "Cuck rule" line with the latest hourly check. Open positions read "cuck rule · hourly · held to settlement".
+
+The 15-minute leg showed no edge in the backtest. To run only the cuck rule, set `WTI_LIVE_15M=false`. Oil D's 15-minute entries stop, and the hourly leg and any open position carry on. It is on by default, so Oil D trades both legs.
 
 ## The cuck chair: `/sendtocuckchair`
 
