@@ -109,7 +109,7 @@ def test_chiefkirkey_command_group():
     trades = group.get_command("trades")
     assert [p.display_name for p in trades.parameters] == ["bot"] and not trades.parameters[0].required
     assert {c.value for c in group.get_command("bot").parameters[0].choices} == {
-        "gold", "oil-A", "oil-B", "oil-C", "oil-D", "oil-E", "gas-A", "gas-B", "gas-C", "gas-D", "gas-E",
+        "oil-A", "oil-B", "oil-C", "oil-D", "oil-E", "gas-A", "gas-B", "gas-C", "gas-D", "gas-E",
     }
 
 

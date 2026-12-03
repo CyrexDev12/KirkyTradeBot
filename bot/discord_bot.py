@@ -14,7 +14,8 @@ from discord import app_commands
 from discord.ext import tasks
 
 from .api import PredictionAPI
-from .updown import GOLD, UpdownPublisher, register_gold_commands
+from .updown import register_gold_commands
+from .gold_live import GoldLivePublisher, register_gold_live_commands
 from .messages import matchup_embed, timestamp, week_embed
 from .paper import PaperPosts, PaperPublisher, PaperTransport, register_paper_commands
 from .player_stats import PlayerPicksPublisher, register_player_commands
@@ -102,7 +103,7 @@ class NFLBot(discord.Client):
         self.scheduler = AlertScheduler(api, store, DiscordTransport(self))
         self.paper_posts = PaperPosts(store.path)
         self.paper_publisher = PaperPublisher(api, self.paper_posts, PaperTransport(self))
-        self.gold_publisher = UpdownPublisher(api, self.paper_posts, self.paper_publisher, GOLD)
+        self.gold_live_publisher = GoldLivePublisher(api, self.paper_posts, self.paper_publisher, guild_id)
         self.player_publisher = PlayerPicksPublisher(api, self.paper_posts, self.paper_publisher)
         self.chief_publisher = ChiefPublisher(api, self.paper_posts, self.paper_publisher)
         self.oil_publisher = OilPublisher(api, self.paper_posts, self.paper_publisher)
@@ -113,6 +114,7 @@ class NFLBot(discord.Client):
         self.register_commands()
         register_paper_commands(self, self.paper_posts)
         register_gold_commands(self)
+        register_gold_live_commands(self)
         register_player_commands(self)
         register_chief_commands(self)
         register_oil_commands(self)
@@ -131,6 +133,7 @@ class NFLBot(discord.Client):
         self.post_alerts.start()
         self.post_desks.start()
         self.post_oil_live.start()
+        self.post_gold_live.start()
         self.post_oil_paper_test.start()
         self.post_player_picks.start()
 
@@ -138,6 +141,7 @@ class NFLBot(discord.Client):
         self.post_alerts.cancel()
         self.post_desks.cancel()
         self.post_oil_live.cancel()
+        self.post_gold_live.cancel()
         self.post_oil_paper_test.cancel()
         self.post_player_picks.cancel()
         await self.api.close()
@@ -167,7 +171,6 @@ class NFLBot(discord.Client):
     @tasks.loop(seconds=30)
     async def post_desks(self):
         if self.is_ready():
-            await self.gold_publisher.tick()
             await self.oil_publisher.tick()
             await self.gas_publisher.tick()
             await self.chief_publisher.tick()
@@ -179,6 +182,14 @@ class NFLBot(discord.Client):
                 await self.oil_live_publisher.tick()
             except Exception as exc:
                 logger.warning("Oil D live update poll failed (%s)", type(exc).__name__)
+
+    @tasks.loop(seconds=10)
+    async def post_gold_live(self):
+        if self.is_ready():
+            try:
+                await self.gold_live_publisher.tick()
+            except Exception as exc:
+                logger.warning("Gold live update poll failed (%s)", type(exc).__name__)
 
     @tasks.loop(seconds=15)
     async def post_oil_paper_test(self):
@@ -267,8 +278,8 @@ class NFLBot(discord.Client):
             await interaction.response.send_message(
                 "🥩 **Beef Kirkey’s menu**\n"
                 "🏈 **NFL** · Pick a game with /weeklymatchup or see this week’s parlay board with /parlay.\n"
-                "🥇 **Gold desk** · /gold-picks, /gold-results, /gold-stats, /gold-account "
-                "(channel: /paper-channels set gold).\n"
+                "🥇 **Gold paper history** · /gold-picks, /gold-results, /gold-stats, /gold-account.\n"
+                "🔴 **Gold live** · Administrators can use /gold-live channel, status, chart, off, or history.\n"
                 "**Player yardage** · /player-stats for a rushing or passing forecast. "
                 "/pygraph for team scoring or player yardage history with a CSV.\n"
                 "🛢️ **Oil desk** · /oil leaderboard compares five WTI models; /oil picks, results, account, "

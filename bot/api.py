@@ -74,7 +74,12 @@ class PredictionAPI:
         return response.json()
 
     async def oil_live(self, path, *, body=None, **params):
-        url = "/api/wti/live" + path
+        return await self._live("/api/wti/live" + path, body, **params)
+
+    async def gold_live(self, path, *, body=None, **params):
+        return await self._live("/api/gold/live" + path, body, **params)
+
+    async def _live(self, url, body, **params):
         headers = self._operator_headers()
         if body is None:
             response = await self.client.get(url, params=params, headers=headers)

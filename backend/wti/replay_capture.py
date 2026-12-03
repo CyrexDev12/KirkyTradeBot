@@ -291,11 +291,12 @@ class StreamBookSource:
 
 
 class MarketStream:
-    def __init__(self, tape, clock, credentials=None, *, quote_source=None):
+    def __init__(self, tape, clock, credentials=None, *, quote_source=None, label="WTI shadow",
+                 credential_env=("WTI_REPLAY_KEY_ID", "WTI_REPLAY_SECRET_KEY")):
         self.tape, self.clock = tape, clock
         self.quote_source = quote_source
-        replay_key = os.getenv("WTI_REPLAY_KEY_ID")
-        replay_secret = os.getenv("WTI_REPLAY_SECRET_KEY")
+        self.label = label
+        replay_key, replay_secret = (os.getenv(name) for name in credential_env) if credential_env else (None, None)
         self.key_id, secret = ((replay_key, replay_secret) if replay_key or replay_secret
                                else credentials or (None, None))
         self.key = None
@@ -307,10 +308,10 @@ class MarketStream:
                 self.key = Ed25519PrivateKey.from_private_bytes(b64decode(secret, validate=True)[:32])
                 self.state = "waiting_for_market"
             except ValueError:
-                logger.warning("WTI shadow streaming key is invalid.")
+                logger.warning("%s streaming key is invalid.", self.label)
                 self.state = "invalid_credentials"
         elif self.key_id or secret:
-            logger.warning("WTI shadow streaming needs both the key ID and secret.")
+            logger.warning("%s streaming needs both the key ID and secret.", self.label)
             self.state = "invalid_credentials"
 
     @property
@@ -337,7 +338,7 @@ class MarketStream:
         try:
             await asyncio.to_thread(method, *args)
         except (OSError, sqlite3.Error, ValueError):
-            logger.warning("WTI shadow tape write failed", exc_info=True)
+            logger.warning("%s tape write failed", self.label, exc_info=True)
 
     async def run(self, window):
         self.window = window
@@ -364,7 +365,10 @@ class MarketStream:
                 if self.clock() < window.end:
                     await self._write(self.tape.append, window.slug, self.clock(), "stream", "gap", {})
                 # Avoid logging handshake headers or remote error messages that may contain credentials.
-                logger.warning("WTI shadow market stream interrupted. REST capture continues.")
+                if self.label == "WTI shadow":
+                    logger.warning("WTI shadow market stream interrupted. REST capture continues.")
+                else:
+                    logger.warning("%s market stream interrupted.", self.label)
                 await asyncio.sleep(min(backoff, max(0, window.end - self.clock())))
                 backoff = min(backoff * 2, 60)
 

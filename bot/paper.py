@@ -14,7 +14,7 @@ from discord import app_commands
 
 logger = logging.getLogger(__name__)
 MARKER = "pub "
-ROUTE_NAMES = {"parlay": "🏈 Weekly NFL parlays", "gold": "🥇 Gold Up/Down paper picks",
+ROUTE_NAMES = {"parlay": "🏈 Weekly NFL parlays",
                "players": "NFL player yardage picks",
                "chief": "🎖️ Chief Beef Kirkey (all-bot status + trade tracker)",
                "oil": "🛢️ WTI crude Up/Down paper picks + oil news",
@@ -44,6 +44,7 @@ class PaperPosts:
                 CREATE TABLE IF NOT EXISTS gold_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS oil_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS oil_info_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS gold_live_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS oil_live_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS oil_paper_test_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS oil_paper_test_notices (
@@ -92,9 +93,15 @@ class PaperPosts:
                 "WHERE kind='crypto'")]
 
     def configure_oil_live(self, guild_id, channel_id, latest_event_id):
+        self._configure_live("oil-live", "oil_live_cursors", guild_id, channel_id, latest_event_id)
+
+    def configure_gold_live(self, guild_id, channel_id, latest_event_id):
+        self._configure_live("gold-live", "gold_live_cursors", guild_id, channel_id, latest_event_id)
+
+    def _configure_live(self, kind, cursors, guild_id, channel_id, latest_event_id):
         with closing(self.connect()) as db, db:
-            db.execute("INSERT OR REPLACE INTO paper_channels VALUES (?,'oil-live',?)", (guild_id, channel_id))
-            db.execute("INSERT OR IGNORE INTO oil_live_cursors VALUES (?,?)", (guild_id, latest_event_id))
+            db.execute("INSERT OR REPLACE INTO paper_channels VALUES (?,?,?)", (guild_id, kind, channel_id))
+            db.execute(f"INSERT OR IGNORE INTO {cursors} VALUES (?,?)", (guild_id, latest_event_id))
 
     def observe_oil_paper_test(self, guild_id, channel_id, health, card, *, subscribe_after=None):
         """Queue a snapshot on setup or heartbeat availability changes. Worker events record entry-gate changes."""
@@ -124,10 +131,10 @@ class PaperPosts:
             db.execute("UPDATE oil_paper_test_notices SET delivered=1 WHERE id=?", (notice_id,))
 
     CURSOR_TABLES = ("updown_cursors", "gold_cursors", "oil_cursors", "oil_info_cursors", "gas_cursors",
-                     "gas_info_cursors", "oil_live_cursors", "oil_paper_test_cursors")
+                     "gas_info_cursors", "oil_live_cursors", "gold_live_cursors", "oil_paper_test_cursors")
 
     def desk_routes(self, kind, table):
-        """Routes for an Up/Down desk (crypto cards share the crypto channel, gold has its own).
+        """Routes for a desk with a separate delivery cursor.
         The cursor is None until the publisher first sees the route, so a new channel starts fresh."""
         if table not in self.CURSOR_TABLES:
             raise ValueError(table)
@@ -368,11 +375,6 @@ def register_paper_commands(bot, posts: PaperPosts):
             await interaction.response.send_message(issue, ephemeral=True)
             return
         posts.set_channel(interaction.guild_id, kind.value, channel.id)
-        if kind.value == "gold":
-            await interaction.response.send_message(
-                f"🥇 Gold picks, wins, losses and outs will post in {channel.mention}. "
-                "See open picks with /gold-picks and results with /gold-results.", ephemeral=True)
-            return
         if kind.value == "parlay":
             await interaction.response.send_message(f"🏈 Weekly parlay boards will post in {channel.mention}. "
                                                     "See the latest with /parlay.", ephemeral=True)

@@ -70,6 +70,29 @@ def floor_to(value, increment):
     return (value / increment).to_integral_value(rounding=ROUND_DOWN) * increment
 
 
+def live_pilot_in_use(path):
+    """Keep exchange exposure exclusive across the two pilots on this VM."""
+    if path is None or not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=.1)) as db:
+        row = db.execute("""SELECT disabled_at, payload,
+                         EXISTS(SELECT 1 FROM trades WHERE state='active') FROM control WHERE id=1""").fetchone()
+    if row is None:
+        raise VenueError("The other pilot's journal state is unavailable.")
+    disabled_at, payload, active = row
+    flags = json.loads(payload)
+    return bool(active or (disabled_at is None and flags.get("worker_configured") and flags.get("entries_configured")))
+
+
+def resume_exclusive_pilot(store, other_journal, at):
+    import fcntl
+
+    lock_path = store.path.parents[2] / "live-entry-control.lock"
+    with lock_path.open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return not live_pilot_in_use(other_journal) and store.resume_operator_pause(at)
+
+
 def signals(path: Path, since, now, action, slug=None):
     if not path.is_file():
         return []
@@ -191,27 +214,19 @@ class EntrySizing:
 
 
 class Pilot:
+    label = "Oil D"
+    reference_label = "WTI"
+    model = "D"
+    market = "wti-15m"
+    entry_exchange_max_age = ENTRY_EXCHANGE_MAX_AGE
+
     def __init__(self, store, venue, feed, directory, amount, clock=time.time, entries_allowed=True, *,
-                 stream_snapshot=None, book_mode=None):
-        self.store, self.venue, self.feed = store, venue, feed
-        self.directory, self.clock = directory, clock
-        self.amount, self.entries_allowed = amount, entries_allowed
-        self.pilot_run = None
-        self.tape = tape_path(directory)
-        self.book_mode = book_mode or ("stream_first" if stream_snapshot is not None else "rest")
-        native_stream = self.book_mode == STREAM_MODE
-        if native_stream and stream_snapshot is None:
-            raise ValueError("WebSocket live entries require a stream source.")
-        self.books = LiveBooks(self.tape, feed, clock, stream_snapshot=stream_snapshot, stream_only=native_stream)
-        # Open positions keep the existing fresh REST fallback if their stream is interrupted.
-        self.exit_books = LiveBooks(self.tape, feed, clock, stream_snapshot=stream_snapshot) if native_stream else self.books
+                 stream_snapshot=None, book_mode=None, other_journal=None):
+        self._initialize_execution(store, venue, feed, directory, amount, clock, entries_allowed,
+                                   stream_snapshot, book_mode, other_journal)
         self.settings = WTI.settings()
         self.stream_signals = (OilDStreamSignals(directory, stream_snapshot, clock, settings=self.settings)
-                               if native_stream else None)
-        self.stream_pending = None
-        self.stream_scan_at = float("-inf")
-        self.stream_check = None
-        self.entry_markets = EntryMarkets(venue, clock)
+                               if self.book_mode == STREAM_MODE else None)
         self.product = next(p for p in self.settings.products if p.key == "wti-15m")
         # The cuck rule: Oil D's hourly leg (backend/wti/cuck.py). Hourly books come over REST.
         self.cuck_enabled = os.getenv("WTI_LIVE_CUCK", "false").strip().lower() == "true"
@@ -225,6 +240,26 @@ class Pilot:
         self.cuck_windows = {}
         self.cuck_scan_at = float("-inf")
         self.cuck_check = None
+
+    def _initialize_execution(self, store, venue, feed, directory, amount, clock, entries_allowed,
+                              stream_snapshot, book_mode, other_journal):
+        self.store, self.venue, self.feed = store, venue, feed
+        self.directory, self.clock = directory, clock
+        self.amount, self.entries_allowed = amount, entries_allowed
+        self.other_journal = other_journal
+        self.pilot_run = None
+        self.tape = tape_path(directory)
+        self.book_mode = book_mode or ("stream_first" if stream_snapshot is not None else "rest")
+        native_stream = self.book_mode == STREAM_MODE
+        if native_stream and stream_snapshot is None:
+            raise ValueError("WebSocket live entries require a stream source.")
+        self.books = LiveBooks(self.tape, feed, clock, stream_snapshot=stream_snapshot, stream_only=native_stream)
+        # Open positions keep the existing fresh REST fallback if their stream is interrupted.
+        self.exit_books = LiveBooks(self.tape, feed, clock, stream_snapshot=stream_snapshot) if native_stream else self.books
+        self.stream_pending = None
+        self.stream_scan_at = float("-inf")
+        self.stream_check = None
+        self.entry_markets = EntryMarkets(venue, clock)
         self.started = clock()
         self.balance_at = float("-inf")
         self.comparison_at = float("-inf")
@@ -240,7 +275,7 @@ class Pilot:
         return self.cuck_product if end - start == HOUR else self.product
 
     def status(self, state, message, **fields):
-        self.report = {"state": state, "message": message, "model": "D", "market": "wti-15m",
+        self.report = {"state": state, "message": message, "model": self.model, "market": self.market,
                        "cuck_rule": "on (hourly leg)" if self.cuck_enabled else "off",
                        "fifteen_minute_leg": "on" if self.fifteen_enabled else "off",
                        "book_mode": self.book_mode,
@@ -272,12 +307,15 @@ class Pilot:
         elif not entries_enabled:
             self.stream_pending = None
             self.status("paused", "New entries are off. The account has no active pilot position.")
+        elif live_pilot_in_use(self.other_journal):
+            self.stream_pending = None
+            self.status("blocked", "Another live pilot is armed or has unresolved exposure.")
         elif risk_total <= -MAX_LOSS:
             self.stream_pending = None
             self.store.disable(now, PILOT_LOSS_PAUSE)
             self.status("paused", "The pilot loss limit stopped new entries.")
         else:
-            message = "Waiting for a fresh Oil D 15-minute entry signal."
+            message = f"Waiting for a fresh {self.label} 15-minute entry signal."
             if self.cuck_enabled:
                 message = ("Waiting for a fresh Oil D 15-minute entry signal or a cuck rule hourly entry."
                            if self.fifteen_enabled else "Waiting for a cuck rule hourly entry.")
@@ -456,7 +494,7 @@ class Pilot:
         timing = {
             "slug": slug, "signal_at": at, "ready_at": ready_at, "window_end": end, "deadline": deadline,
             "side": payload["side"], "limit": payload["limit"], "depth_share": str(DEPTH_SHARE),
-            "attempt_started_at": started, "max_exchange_age_seconds": ENTRY_EXCHANGE_MAX_AGE,
+            "attempt_started_at": started, "max_exchange_age_seconds": self.entry_exchange_max_age,
             "book_mode": self.book_mode, "signal_source": payload.get("signal_source", "paper"),
             "quotes": [], "outcome": "interrupted",
         }
@@ -546,6 +584,8 @@ class Pilot:
         assess = EntrySizing(payload["side"], price, step, max_quantity).assess
         if stream_intent is not None:
             def assess(book):
+                if not usable(book, self.clock(), ready_at, exchange_max_age=self.entry_exchange_max_age):
+                    return "book_stale", {}
                 estimate = simulate_arrival(stream_intent, book, now=self.clock(), minimum_quantity=step,
                                             price_tick=tick, buying_power=buying_power, pilot_budget=self.pilot_budget,
                                             net_pnl=net_pnl)
@@ -562,7 +602,7 @@ class Pilot:
             book = await quote_task
         except TimeoutError:
             timing["decision_at"] = self.clock()
-            return skip("book_timeout", "The signal expired while waiting for a fresh WTI book.")
+            return skip("book_timeout", f"The signal expired while waiting for a fresh {self.reference_label} book.")
         except FeedError as exc:
             timing["decision_at"] = self.clock()
             reason = getattr(exc, "reason", "book_unavailable")
@@ -602,7 +642,7 @@ class Pilot:
                     or decimal(window.theta) != stream_intent.theta):
                 return skip("contract_changed", "The public contract terms differ from the verified entry terms.")
             if not self.stream_signals.inputs_are_current(inputs, now):
-                return skip("index_unavailable", "WTI reference prices expired before submission.")
+                return skip("index_unavailable", f"{self.reference_label} reference prices expired before submission.")
             hold = self.stream_signals.entry_hold(window, inputs, now)
             if hold:
                 return skip("news_or_shock_hold", hold)
@@ -630,9 +670,11 @@ class Pilot:
                 final_quantity = decimal(final_details["eligible_quantity"])
             timing["final_eligible_depth"] = final_details.get("eligible_depth")
             timing["final_book_received_at"] = final_book.at
-        if not (final_book is not None and usable(final_book, checked, ready_at, exchange_max_age=ENTRY_EXCHANGE_MAX_AGE)
+        if not (final_book is not None and usable(final_book, checked, ready_at,
+                                                  exchange_max_age=self.entry_exchange_max_age)
                 and final_quantity >= quantity and self.entry_is_current(payload, end)
-                and self.entry_markets.verified(slug, end) == market):
+                and self.entry_markets.verified(slug, end) == market and not live_pilot_in_use(self.other_journal)
+                and self.store.enabled(self.entries_allowed)):
             message = "The quote, depth, signal, or contract check changed before submission."
             self.store.update_order(order["id"], "ORDER_STATE_CANCELED", self.clock(), payload={"reason": message})
             return skip("quote_or_rules_changed_at_send", message)
@@ -650,7 +692,7 @@ class Pilot:
                       acknowledged_at=saved["updated_at"], filled=saved["payload"].get("filled"))
         self.status("working", "A cuck rule hourly entry was submitted. Checking exchange fills."
                     if payload.get("signal_source") == CUCK_SOURCE else
-                    "An Oil D entry was submitted. Checking exchange fills.")
+                    f"A live {self.label} entry was submitted. Checking exchange fills.")
         return True
 
     def request(self, slug, side, action, quantity, price, expires_at=None, **extra):
@@ -899,7 +941,7 @@ class Pilot:
         self.store.close_trade(trade["id"], self.clock(), "CLOSED", {"net_pnl": str(net), "fees": str(fees),
                                "fees_exact": fees_exact, "payout": str(payout), "exit_reason": reason,
                                "signal_at": entry["request"]["signal_at"]})
-        self.status("waiting", "The Oil D position closed and the result was recorded.")
+        self.status("waiting", f"The {self.label} position closed and the result was recorded.")
 
 
 async def serve():
@@ -943,7 +985,8 @@ async def run(directory, store):
                 venue = LiveVenue(private, key, secret)
                 feed = Feed(ReadOnlyVenueClient(public, min_interval=.2, max_retries=0), public)
                 pilot = Pilot(store, venue, feed, directory, amount, entries_allowed=enable,
-                              stream_snapshot=stream.snapshot if book_mode != "rest" else None, book_mode=book_mode)
+                              stream_snapshot=stream.snapshot if book_mode != "rest" else None, book_mode=book_mode,
+                              other_journal=live_path(directory.parent / "gold"))
             except (ValueError, ArithmeticError, VenueError, StopIteration):
                 message = "Live configuration is invalid. Check the credentials and pilot budget."
         if pilot:
@@ -1021,7 +1064,7 @@ async def run_pilot(store, pilot, enable, message, stop):
             block = pilot.report.get("message") if pilot.report.get("state") == "blocked" else None
             if block and block != last_block:
                 store.event("blocked", time.time(), {"title": "Live execution blocked", "message": block})
-                LOG.warning("Oil D live execution blocked: %s", block)
+                LOG.warning("%s live execution blocked: %s", pilot.label, block)
             last_block = block
             store.heartbeat(time.time(), {"worker_configured": True, "entries_configured": enable, **pilot.report,
                                           "entry_contract": pilot.entry_markets.status()})
@@ -1049,7 +1092,7 @@ async def begin_pilot(store, venue, pilot_key, budget, *, configured_cap, clock=
             check.cancel()
         await asyncio.gather(*checks, return_exceptions=True)
     if any(positions.values()) or orders:
-        raise ValueError("The exchange account has an open position or working order. Leave Oil D paused until flat.")
+        raise ValueError("The exchange account has an open position or working order. Leave the pilot paused until flat.")
     return store.start_pilot(pilot_key, budget, clock(), buying_power)
 
 
@@ -1069,8 +1112,9 @@ async def begin_pilot_on_vm(pilot_key, budget):
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     if sys.argv[1:] == ["--resume-operator-pause"]:
-        if not LiveStore(live_path(WTI.directory())).resume_operator_pause(time.time()):
-            raise SystemExit("Live entries were not resumed. Check the operator pause, flat position, and current pilot heartbeat.")
+        directory = WTI.directory()
+        if not resume_exclusive_pilot(LiveStore(live_path(directory)), live_path(directory.parent / "gold"), time.time()):
+            raise SystemExit("Live entries were not resumed. Check the pause, heartbeat, and both pilots' exposure.")
         print("Oil D live entries resumed.")
     elif sys.argv[1:2] == ["--begin-pilot"]:
         parser = argparse.ArgumentParser(description="Configure a funded Oil D pilot while entries are paused.")

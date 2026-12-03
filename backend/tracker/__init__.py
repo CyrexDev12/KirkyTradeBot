@@ -4,7 +4,6 @@ It reads each desk's own journal and health file (it never writes to them) and
 returns, per desk, a traffic-light state plus balance, today's P&L, open risk and
 record, and a single normalized list of recent trades across all desks:
 
-* ``gold``    — Polymarket gold Up/Down 5m/15m/1h (``backend.gold``)
 * ``oil-A`` … ``oil-E`` — Polymarket WTI crude Up/Down, one desk per competing model (``backend.wti``)
 * ``gas-A`` … ``gas-E`` — Polymarket natural gas Up/Down, one desk per competing model (``backend.natgas``)
 
@@ -101,15 +100,6 @@ def _updown_like(desk_id, name, emoji, store, health_path, settings, now, limit=
                  open_count=len(acct["open_trades"]), at_risk=acct["open_stake"], record=_record(trades)), trades
 
 
-def _gold(now, limit=40):
-    from ..gold import SETTINGS, data_directory
-    from ..updown.api import _store
-
-    directory = data_directory()
-    return _updown_like("gold", "Gold Up/Down", "🥇", _store(directory / "paper.sqlite3"),
-                        directory / "health.json", SETTINGS, now, limit)
-
-
 def _record(trades):
     done = [t for t in trades if t["status"] in CLOSED_STATUSES]
     return {"wins": sum(t["pnl"] > 0 for t in done), "losses": sum(t["pnl"] < 0 for t in done),
@@ -134,7 +124,7 @@ def _energy_collectors():
                  for c in (WTI, NATGAS) for m in c.models() if m in MODEL_INFO)
 
 
-COLLECTORS = (("gold", "Gold Up/Down", "🥇", _gold), *_energy_collectors())
+COLLECTORS = _energy_collectors()
 
 
 def collect(now: datetime | None = None, collectors=COLLECTORS, limit: int = 40):

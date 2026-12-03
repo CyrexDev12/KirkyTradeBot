@@ -91,12 +91,15 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-  gold-worker:
+  gold-live-worker:
     image: nfl-fair-value-backend:latest
     pull_policy: never
     init: true
     restart: unless-stopped
-    command: ["python", "-m", "backend.gold.worker"]
+    command: ["python", "-m", "backend.gold.live_worker"]
+    env_file:
+      - path: ./.secrets/gold-live.env
+        required: false
     depends_on:
       backend:
         condition: service_healthy
@@ -106,11 +109,11 @@ services:
     volumes:
       - predictions:/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import datetime as dt,json,pathlib; h=json.loads(pathlib.Path('/data/gold/health.json').read_text()); assert (dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(h['last_heartbeat'])).total_seconds()<180"]
-      interval: 30s
-      timeout: 10s
+      test: ["CMD", "python", "-c", "import sqlite3,time; db=sqlite3.connect('file:/data/gold/live/live.sqlite3?mode=ro',uri=True); row=db.execute('SELECT heartbeat_at FROM control WHERE id=1').fetchone(); assert row and row[0] is not None and 0 <= time.time()-row[0] < 60"]
+      interval: 10s
+      timeout: 5s
       retries: 3
-      start_period: 45s
+      start_period: 15s
     logging:
       driver: json-file
       options:

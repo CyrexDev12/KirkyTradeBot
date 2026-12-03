@@ -104,7 +104,10 @@ def path(value):
     return pathlib.Path(value)
 if args[0] == 'inspect':
     if args[2] == '{{.Image}}': print('sha256:old-backend')
-    elif args[2] == '{{.State.Running}}': print('false' if args[-1] == 'old-crypto-worker' else 'true')
+    elif args[2] == '{{.State.Running}}':
+        stopped = args[-1] == 'old-crypto-worker' or (
+            args[-1] == 'old-gold-worker' and failure == 'activation-gold-paper-stopped')
+        print('false' if stopped else 'true')
     elif '/data' in args[2]: print('nfl-fair-value_predictions')
     else: print('nfl-fair-value_bot-state')
 elif args[0] == 'image': pass
@@ -116,6 +119,9 @@ elif args[0] == 'stop':
 elif args[0] == 'run':
     if '--entrypoint' in args:
         assert '--network' in args and args[args.index('--network')+1] == 'none'
+        if 'Gold paper still has an open position.' in args[-1]:
+            assert 'type=volume,source=nfl-fair-value_predictions,target=/data,readonly' in args
+            sys.exit(28 if failure == 'gold-paper-inflight' else 0)
         assert '--mount' not in args and '--read-only' in args
         assert 'os.getuid() == 10001' in args[-1]
         sys.exit(29 if failure == 'imports' else 0)
@@ -130,11 +136,18 @@ elif args[0] == 'compose':
     index = next(i for i, value in enumerate(args) if value in actions)
     action, options = args[index], args[index+1:]
     rollback = any('rollback-images.yaml' in a for a in args)
-    if action == 'config' and '--services' in options: print('backend\nbot\npaper-worker\ncrypto-worker')
+    if action == 'config' and '--services' in options:
+        print('backend\nbot\npaper-worker\ncrypto-worker\ngold-worker')
+        if failure == 'gold-live-exposure': print('gold-live-worker')
     elif action == 'ps' and '-q' in options: print('old-' + options[-1])
     elif action == 'build' and failure == 'build': sys.exit(17)
-    elif action == 'up' and failure == 'activation' and not rollback: sys.exit(19)
+    elif action == 'up' and failure in ('activation', 'activation-gold-paper-stopped') and not rollback:
+        sys.exit(19)
     elif action == 'exec':
+        if 'Gold has an active position or order.' in options[-1] and failure == 'gold-live-exposure':
+            sys.exit(1)
+        if 'Gold paper still has an open position.' in options[-1] and failure == 'gold-paper-exposure':
+            sys.exit(1)
         if 'raise SystemExit(not uncertainty_profiles_current())' in options[-1]:
             sys.exit(1 if failure in ('profiles', 'missing-profiles') else 0)
         if 'backend.trading.cli' in options and failure == 'profiles': sys.exit(21)
@@ -143,12 +156,17 @@ elif args[0] == 'compose':
             assert 'api.oil_live("/chart", time="24h")' in options[-1], 'Deployment must verify the live chart endpoint'
             for endpoint in ('"/status"', '"/events", after=0, limit=1', '"/chart", time="24h"'):
                 assert f'api.oil_paper_test({endpoint})' in options[-1], 'Deployment must verify the paper account endpoints'
+                assert f'api.gold_live({endpoint})' in options[-1], 'Deployment must verify the Gold live endpoints'
+            assert 'api.gold_live("/history", limit=10)' in options[-1]
 else: raise SystemExit('Unexpected Docker command: ' + repr(args))
 '''
 
 
 @pytest.mark.skipif(not BASH or not Path(BASH).exists(), reason="Bash is required")
-@pytest.mark.parametrize("failure", ["", "build", "imports", "backup", "activation", "profiles", "missing-profiles", "new-secret"])
+@pytest.mark.parametrize("failure", [
+    "", "build", "imports", "backup", "activation", "profiles", "missing-profiles", "new-secret",
+    "gold-live-exposure", "gold-paper-exposure", "gold-paper-inflight", "activation-gold-paper-stopped",
+])
 def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     home = tmp_path / "vm"
     app = home / "nfl-fair-value"
@@ -157,10 +175,11 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     (app / "backend/old.py").write_text("old release")
     (app / "bot").mkdir()
     (app / "compose.yaml").write_text("name: nfl-fair-value\nservices:\n  backend: {}\n  bot: {}\n"
-                                     "  paper-worker: {}\n  crypto-worker: {}\n")
+                                     "  paper-worker: {}\n  crypto-worker: {}\n  gold-worker: {}\n")
     (app / ".env").write_text("DISCORD_GUILD_ID=123\n")
     (app / ".secrets").mkdir()
     (app / ".secrets/discord_token.txt").write_text("existing-private-discord-value")
+    (app / ".secrets/gold-live.env").write_text("GOLD_LIVE_KEY_ID=existing-private-gold-value\n")
     if failure != 'new-secret':
         (app / ".secrets/paper_operator_token.txt").write_text("existing-private-operator-value")
     volume = tmp_path / "live-volume"
@@ -193,7 +212,11 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     env['NFL_DEPLOY_HOME'] = shell_path(home)
     command = f'export PATH="{shell_path(bin_dir)}:$PATH"; bash deploy/azure/update-on-vm.sh "{shell_path(package)}"'
     result = subprocess.run([str(BASH), '-c', command], cwd=ROOT, env=env, text=True, capture_output=True)
-    expected = 0 if failure in ('', 'missing-profiles', 'new-secret') else {'build': 17, 'imports': 29, 'backup': 23, 'activation': 19, 'profiles': 21}[failure]
+    expected = 0 if failure in ("", "missing-profiles", "new-secret") else {
+        "build": 17, "imports": 29, "backup": 23, "activation": 19, "profiles": 21,
+        "gold-live-exposure": 1, "gold-paper-exposure": 1, "gold-paper-inflight": 28,
+        "activation-gold-paper-stopped": 19,
+    }[failure]
     assert result.returncode == expected, result.stdout + result.stderr
     assert Path(str(package) + '.status').read_text().strip() == str(expected)
     assert (app / '.secrets/discord_token.txt').read_text() == 'existing-private-discord-value'
@@ -201,49 +224,64 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     assert (app / '.secrets/paper_operator_token.txt').read_text() == expected_operator
     assert 'private-discord-value' not in result.stdout + result.stderr
     assert 'private-operator-value' not in result.stdout + result.stderr
+    assert 'private-gold-value' not in result.stdout + result.stderr
+    assert (app / '.secrets/gold-live.env').read_text() == 'GOLD_LIVE_KEY_ID=existing-private-gold-value\n'
     assert (app / '.env').read_text() == 'DISCORD_GUILD_ID=123\n'
     assert (volume / 'preserved-state').read_text() == 'prediction and delivery history'
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert not any('down' in call or 'prune' in call for call in calls)
     rollback = [call for call in calls if 'up' in call and any('rollback-images.yaml' in a for a in call)]
-    assert bool(rollback) == (failure in ('backup', 'activation', 'profiles'))
+    before_stop = ("build", "imports", "gold-live-exposure", "gold-paper-exposure")
+    assert bool(rollback) == (failure in (
+        "backup", "activation", "profiles", "gold-paper-inflight", "activation-gold-paper-stopped",
+    ))
     if rollback:
         assert 'paper-worker' in rollback[0] and 'crypto-worker' not in rollback[0]
+        assert ('gold-worker' in rollback[0]) == (failure != "activation-gold-paper-stopped")
     if expected:
         assert (app / 'backend/old.py').read_text() == 'old release'
     else:
         assert not (app / 'backend/old.py').exists()
         assert (app / 'backend/trading/parlay_worker.py').exists()
-        for service in ('paper-worker', 'crypto-worker', 'updown-worker'):
+        for service in ('paper-worker', 'crypto-worker', 'updown-worker', 'gold-worker'):
             assert f'  {service}:' not in (app / 'compose.yaml').read_text()
         activations = [call for call in calls if 'up' in call]
         assert any('parlay-worker' in call and '--wait' in call for call in activations)
-        assert all(not {'paper-worker', 'crypto-worker', 'updown-worker'} & set(call) for call in activations)
+        assert all(not {'paper-worker', 'crypto-worker', 'updown-worker', 'gold-worker'} & set(call)
+                   for call in activations)
+        assert any('gold-live-worker' in call and '--wait' in call for call in activations)
         assert any('/api/players/projection' in call[-1] and '/api/graphs/team-points' in call[-1]
                    for call in calls if call[0] == 'compose' and 'exec' in call)
         assert 'Update complete.' in result.stdout
-    if failure in ('build', 'imports'):
+    if failure in before_stop:
         assert not any('stop' in call for call in calls)
         assert not any('up' in call for call in calls)
     else:
         assert ['stop', '--time', '60', 'orphan-updown-worker'] in calls
-        import_checks = [i for i, call in enumerate(calls) if call[0] == 'run' and '--entrypoint' in call]
+        import_checks = [i for i, call in enumerate(calls) if call[0] == 'run' and '--entrypoint' in call
+                         and '--mount' not in call]
         assert len(import_checks) == 3
         assert max(import_checks) < next(i for i, call in enumerate(calls) if 'stop' in call)
         backend_check = calls[import_checks[0]][-1]
         assert 'Desk(None); Desk(None, commodity=NATGAS)' in backend_check
-    if failure not in ('build', 'imports', 'backup'):
+    if failure not in (*before_stop, 'backup', 'gold-paper-inflight'):
         backups = list((home / 'nfl-backups').glob('*/nfl-fair-value_bot-state.tar.gz'))
         assert len(backups) == 1
         with tarfile.open(backups[0]) as backup:
             assert backup.extractfile('./preserved-state').read() == b'prediction and delivery history'
     if failure != 'build':
         import_commands = [call[-1] for call in calls if call[0] == 'run' and '--entrypoint' in call]
-        assert any('backend.updown.worker' in code and 'backend.gold.worker' in code
+        assert any('backend.updown.worker' in code and 'backend.gold.live_worker' in code
                    and 'backend.wti.worker' in code and 'backend.natgas.worker' in code
                    for code in import_commands)
         if failure != 'imports':
             assert any('import backend.trading.parlay_worker' in code for code in import_commands)
+    legacy_halts = [call for call in calls if 'Gold paper desk retired' in call[-1]]
+    assert bool(legacy_halts) == (failure not in ('build', 'imports', 'gold-live-exposure'))
+    if failure == 'gold-live-exposure':
+        assert '/gold-live off' in result.stderr
+    if failure == 'gold-paper-exposure':
+        assert 'Gold paper entries are paused' in result.stderr
 
 
 @pytest.mark.skipif(not BASH or not Path(BASH).exists(), reason="Bash is required")

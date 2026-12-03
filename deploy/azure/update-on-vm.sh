@@ -13,11 +13,17 @@ managed=(backend bot frontend deploy scripts tests docs Dockerfile requirements.
 stopped=false
 source_changed=false
 rollback_services=()
+retired_services=(paper-worker crypto-worker updown-worker gold-worker)
 compose=(sudo docker compose --project-name "$project" --project-directory "$app_dir" -f "$app_dir/compose.yaml")
 new_compose=(sudo docker compose --project-name "$project" --project-directory "$stage" -f "$stage/compose.yaml")
 
 is_retired() {
-    [[ "$1" == paper-worker || "$1" == crypto-worker || "$1" == updown-worker ]]
+    [[ " ${retired_services[*]} " == *" $1 "* ]]
+}
+
+running_containers() {
+    sudo docker ps -q --filter "label=com.docker.compose.project=$project" \
+        --filter "label=com.docker.compose.service=$1"
 }
 
 finish() {
@@ -103,7 +109,7 @@ printf 'services:\n' > "$backup/rollback-images.yaml"
 backend_image=''
 for service in "${old_services[@]}"; do
     container="$("${compose[@]}" ps -a -q "$service")"
-    if is_retired "$service"; then
+    if is_retired "$service" || [[ "$service" == gold-live-worker ]]; then
         [[ -n "$container" ]] || continue
         running="$(sudo docker inspect --format '{{.State.Running}}' "$container")"
         [[ "$running" == true ]] || continue
@@ -138,7 +144,7 @@ for service in backend bot parlay-worker; do
         imports='import bot.discord_bot; import bot.paper; import bot.player_stats; from matplotlib.backends.backend_agg import FigureCanvasAgg; from matplotlib.figure import Figure; FigureCanvasAgg(Figure()).draw()'
     elif [[ "$service" == backend ]]; then
         # Build the desks with their production defaults using only disposable storage.
-        imports='import backend.app; import backend.crypto.worker; import backend.updown.worker; import backend.gold.worker; import backend.natgas.worker; import backend.wti.replay; import backend.wti.replay_capture; import backend.wti.live_worker; import backend.wti.oil_d_shadow_exits; import backend.wti.oil_d_paper; import backend.wti.paper_execution_replay; from backend.wti.worker import Desk; from backend.wti.commodity import NATGAS; Desk(None); Desk(None, commodity=NATGAS)'
+        imports='import backend.app; import backend.crypto.worker; import backend.updown.worker; import backend.gold.live_worker; import backend.natgas.worker; import backend.wti.replay; import backend.wti.replay_capture; import backend.wti.live_worker; import backend.wti.oil_d_shadow_exits; import backend.wti.oil_d_paper; import backend.wti.paper_execution_replay; from backend.wti.worker import Desk; from backend.wti.commodity import NATGAS; Desk(None); Desk(None, commodity=NATGAS)'
     else
         imports='import backend.trading.parlay_worker'
     fi
@@ -169,19 +175,65 @@ if status.get("worker_configured") and status.get("entries_configured") and not 
     fi
 fi
 
+# A future update must leave the existing Gold live worker in service while any
+# journaled position or uncertain order needs management.
+if [[ " ${old_services[*]} " == *" gold-live-worker "* || -n "$(running_containers gold-live-worker)" ]]; then
+    if ! "${compose[@]}" exec -T backend python -c '
+from backend.gold import data_directory
+from backend.wti.live_store import LiveStore, live_path
+path = live_path(data_directory())
+if not path.is_file():
+    raise SystemExit("The Gold live journal could not be found.")
+status = LiveStore(path).status()
+if status["active_trade"] is not None:
+    raise SystemExit("Gold has an active position or order.")
+if status.get("worker_configured") and not status["paused"]:
+    raise SystemExit("Gold live entries must be durably paused.")
+'; then
+        echo 'Update blocked before stopping services. Use /gold-live off, then wait for /gold-live status to show no active position or order.' >&2
+        exit 1
+    fi
+fi
+
+gold_paper_guard='
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+path = Path("/data/gold/paper.sqlite3")
+if path.is_file():
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        if db.execute("SELECT 1 FROM trades WHERE status = ? LIMIT 1", ("OPEN",)).fetchone():
+            raise SystemExit("Gold paper still has an open position.")
+'
+gold_paper_retirement=false
+if [[ " ${old_services[*]} " == *" gold-worker "* || -n "$(running_containers gold-worker)" ]]; then
+    gold_paper_retirement=true
+    # This survives rollbacks and leaves other desks' operator controls untouched.
+    "${compose[@]}" exec -T backend python -c 'from backend.control import halt; halt(("gold",), "Gold paper desk retired", "deployment")'
+    if ! "${compose[@]}" exec -T backend python -c "$gold_paper_guard"; then
+        echo 'Update blocked before stopping services. Gold paper entries are paused. Wait for existing positions to close and retry.' >&2
+        exit 1
+    fi
+fi
+
 echo 'Pausing services for a consistent backup of the databases and prediction files...'
 stopped=true
 "${compose[@]}" stop --timeout 60
-for service in paper-worker crypto-worker updown-worker; do
+for service in "${retired_services[@]}"; do
     # Also catch a running container left behind by a previous Compose change.
-    containers="$(sudo docker ps -q --filter "label=com.docker.compose.project=$project" \
-        --filter "label=com.docker.compose.service=$service")"
+    containers="$(running_containers "$service")"
     if [[ -n "$containers" ]]; then
         while IFS= read -r container; do
             sudo docker stop --time 60 "$container"
         done <<< "$containers"
     fi
 done
+if [[ "$gold_paper_retirement" == true ]]; then
+    # Catch any paper fill already in flight when the retirement halt was written.
+    sudo docker run --rm --network none --read-only \
+        --mount "type=volume,source=${project}_predictions,target=/data,readonly" \
+        --entrypoint python "$backend_image" -c "$gold_paper_guard"
+fi
 for volume in "${project}_predictions" "${project}_bot-state"; do
     sudo docker run --rm --network none --user 0 \
         --mount "type=volume,source=$volume,target=/source,readonly" \
@@ -197,7 +249,7 @@ for item in "${managed[@]}"; do
 done
 
 # Recreate to remount secret files and refresh command registration. Keep volumes.
-"${compose[@]}" up -d --no-build --force-recreate --wait --wait-timeout 900 backend bot parlay-worker gold-worker wti-worker natgas-worker
+"${compose[@]}" up -d --no-build --force-recreate --wait --wait-timeout 900 backend bot parlay-worker wti-worker natgas-worker
 
 # Keep the existing versioned NFL model uncertainty artifacts up to date.
 if ! "${compose[@]}" exec -T backend python -c 'from backend.trading.inputs import uncertainty_profiles_current; raise SystemExit(not uncertainty_profiles_current())'; then
@@ -231,7 +283,15 @@ async def check():
         assert isinstance(paper_events["events"], list) and isinstance(paper_events["latest_id"], int)
         paper_chart = await api.oil_paper_test("/chart", time="24h")
         assert isinstance(paper_chart["available"], bool)
-        print("Operator authentication, Oil D event feeds, and both P&L charts verified.")
+        gold = await api.gold_live("/status")
+        assert isinstance(gold["enabled"], bool) and gold["active_trade"] is None
+        gold_events = await api.gold_live("/events", after=0, limit=1)
+        assert isinstance(gold_events["events"], list) and isinstance(gold_events["latest_id"], int)
+        gold_chart = await api.gold_live("/chart", time="24h")
+        assert isinstance(gold_chart["available"], bool)
+        gold_history = await api.gold_live("/history", limit=10)
+        assert gold_history["mode"] == "LIVE" and isinstance(gold_history["trades"], list)
+        print("Verified operator authentication and the Oil D and Gold event feeds and charts.")
     finally: await api.close()
 asyncio.run(check())'
 curl -fsS http://127.0.0.1:8000/api/gold/account > /dev/null
@@ -241,7 +301,9 @@ curl -fsS http://127.0.0.1:8000/api/paper/parlay > /dev/null
 "${compose[@]}" exec -T backend python -c 'import json, urllib.request; paths = json.load(urllib.request.urlopen("http://127.0.0.1:8000/openapi.json", timeout=10))["paths"]; assert {"/api/players/projection", "/api/players/picks", "/api/graphs/team-points"} <= paths.keys()'
 curl -fsS http://127.0.0.1:8000/healthz
 "${compose[@]}" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 90 wti-live-worker
+"${compose[@]}" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 90 gold-live-worker
 "${compose[@]}" ps
 printf '\nUpdate complete. Backup: %s\n' "$backup"
 echo 'In Discord, try /player-stats and /pygraph, and use /paper-channels set to choose the player picks channel.'
 echo 'For Oil D live setup and status, see docs/OIL_LIVE.md and /oil-live status.'
+echo 'For Gold live status, use /gold-live status.'

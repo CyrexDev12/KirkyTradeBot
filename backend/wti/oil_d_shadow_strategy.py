@@ -92,9 +92,10 @@ def _from_quantity_units(decision, step):
 
 
 def signal_for_quote(window: Window, book: Book | None, *, now: float, fair_up: float | None, settings: Settings,
-                     balance, open_stake, today_pnl, held=False, minimum_quantity=1) -> ShadowDecision:
+                     balance, open_stake, today_pnl, held=False, minimum_quantity=1,
+                     market_key="wti-15m") -> ShadowDecision:
     """Run the desk's decision rule on a stream quote, in integer venue-size units."""
-    if window.key != "wti-15m" or window.end - window.start != 900:
+    if window.key != market_key or window.end - window.start != 900:
         return ShadowDecision("wrong_market")
     if book is None:
         return ShadowDecision("book_unavailable")

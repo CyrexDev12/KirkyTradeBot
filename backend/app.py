@@ -21,6 +21,7 @@ from .forecast_feed import game_forecast, upcoming
 from .model import get_metrics, get_predictions, needs_refresh as winner_needs_refresh, train
 from .trading.api import parlay_router
 from .gold.api import router as gold_router
+from .gold.live_api import router as gold_live_router
 from .tracker.api import router as tracker_router
 from .wti.api import router as wti_router
 from .wti.live_api import router as wti_live_router
@@ -42,6 +43,7 @@ app = FastAPI(title="NFL Fair Value", version="1.0.0")
 STATIC = Path(__file__).resolve().parents[1] / "frontend"
 app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
 app.include_router(parlay_router)
+app.include_router(gold_live_router)
 app.include_router(gold_router)
 app.include_router(player_router)
 app.include_router(team_graph_router)

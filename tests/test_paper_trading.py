@@ -835,15 +835,16 @@ def test_paper_only_cannot_reach_order_submission():
         StrategyConfig(mode="LIVE")
     root = Path(__file__).resolve().parents[1] / "backend"
     live_adapter = root / "wti" / "live_venue.py"
-    live_worker = root / "wti" / "live_worker.py"
+    live_access = {live_adapter, root / "wti" / "live_worker.py",
+                   root / "gold" / "live_venue.py", root / "gold" / "live_worker.py"}
     for file in root.rglob("*.py"):
         text = file.read_text(encoding="utf-8")
         if file != live_adapter:
             # Only the dedicated authenticated adapter can name or call exchange write routes.
             assert not re.search(r"/v1/orders|create[-_]?order|(client|httpx|session|venue)\.(post|put|delete)\(",
                                  text, re.I), file
-        if file not in (live_adapter, live_worker):
-            assert not re.search(r"\blive_venue\b|\bLiveVenue\b", text), file
+        if file not in live_access:
+            assert not re.search(r"\b(?:live_venue|LiveVenue|GoldLiveVenue)\b", text), file
 
 
 def test_paper_api_endpoints(tmp_path, monkeypatch):

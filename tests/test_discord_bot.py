@@ -188,7 +188,7 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
                                  "gold-account","gold-results","gold-stats","gold-picks","chiefkirkey","oil","oil-live",
                                  "oilpaperlivetest","oilpaperlivetestchannel","oillivepapertradehistory",
                                  "oillivepapertradehistroy","oillivetradehistory","gas","player-stats","pygraph",
-                                 "sendtocuckchair"}
+                                 "sendtocuckchair","gold-live"}
         assert bot.intents.value == 1
         for command in commands.values():
             command.to_dict(bot.tree)
@@ -199,18 +199,23 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
         channel_setup = commands["paper-channels"].get_command("set")
         with pytest.raises(discord.app_commands.MissingPermissions):
             channel_setup.checks[0](SimpleNamespace(permissions=discord.Permissions.none()))
-        assert {c.value for c in channel_setup.parameters[0].choices} == {"parlay", "gold", "players", "chief", "oil", "gas"}
+        assert {c.value for c in channel_setup.parameters[0].choices} == {"parlay", "players", "chief", "oil", "gas"}
         interaction = SimpleNamespace(response=AsyncMock())
         await commands["help"].callback(interaction)
         help_text = interaction.response.send_message.await_args.args[0]
-        assert "/parlay" in help_text and "/weeklymatchup" in help_text
+        assert all(command in help_text for command in ("/parlay", "/weeklymatchup", "/gold-live", "/gold-results"))
+        assert "/paper-channels set gold" not in help_text
         assert all(command not in help_text for command in ("/performance", "/crypto-trades", "/updown-trades"))
         live = commands["oil-live"]
         assert {c.name for c in live.commands} == {"channel", "status", "chart", "off"}
+        gold_live = commands["gold-live"]
+        assert gold_live.guild_only and gold_live.default_permissions.administrator
+        assert {c.name for c in gold_live.commands} == {"channel", "status", "chart", "off", "history"}
         paper_test = commands["oilpaperlivetest"]
         assert {c.name for c in paper_test.commands} == {"graph", "status"}
         assert commands["oilpaperlivetestchannel"].parameters[0].name == "channel"
-        for command in [*live.commands, *paper_test.commands, commands["oilpaperlivetestchannel"]]:
+        for command in [*live.commands, *gold_live.commands, *paper_test.commands,
+                        commands["oilpaperlivetestchannel"]]:
             check_live_user = command.checks[0]
             with pytest.raises(discord.app_commands.CheckFailure):
                 check_live_user(SimpleNamespace(guild_id=12, permissions=discord.Permissions(manage_guild=True)))
@@ -408,14 +413,15 @@ def test_channel_setup_checks_parlay_destination_and_hides_legacy_routes(payload
         assert bot.paper_posts.channels(12) == {}
         bot.paper_posts.set_channel(12, "crypto", 31)
         bot.paper_posts.set_channel(12, "picks", 41)
+        bot.paper_posts.set_channel(12, "gold", 52)
         await setup.callback(interaction, channel(32))
         await setup.callback(interaction, channel(42))
         retired = discord.app_commands.Choice(name="crypto", value="crypto")
         await group.get_command("set").callback(interaction, retired, channel(51))
-        assert bot.paper_posts.channels(12) == {"crypto": 31, "parlay": 42, "picks": 41}
+        assert bot.paper_posts.channels(12) == {"crypto": 31, "parlay": 42, "picks": 41, "gold": 52}
         await group.get_command("show").callback(interaction)
         output = interaction.response.send_message.await_args.args[0]
-        assert "<#42>" in output and "<#31>" not in output and "<#41>" not in output
+        assert "<#42>" in output and all(channel not in output for channel in ("<#31>", "<#41>", "<#52>"))
     asyncio.run(check())
 
 

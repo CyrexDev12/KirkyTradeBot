@@ -53,7 +53,7 @@ async def send_trade_history(interaction, load, *, title, footer):
     await interaction.followup.send(embed=publication_embed(card), ephemeral=True)
 
 
-def status_card(data, channel_id):
+def status_card(data, channel_id, *, desk="Oil D", footer=FOOTER):
     state = data.get("state")
     message = data.get("message") or ""
     if data.get("paused"):
@@ -123,10 +123,10 @@ def status_card(data, channel_id):
     if data.get("cuck_rule"):
         check = f" · {data['cuck_check']}" if data.get("cuck_check") else ""
         fields.append(("Cuck rule", f"{data['cuck_rule']}{check}"))
-    return {"title": "🔴 Oil D live status", "footer": FOOTER, "description": message, "fields": fields}
+    return {"title": f"🔴 {desk} live status", "footer": footer, "description": message, "fields": fields}
 
 
-def event_card(event):
+def event_card(event, *, desk="Oil D", footer=FOOTER):
     order = event.get("order") or {}
     request = order.get("request") or {}
     execution = order.get("payload") or {}
@@ -160,25 +160,52 @@ def event_card(event):
         label = "Net P&L (estimated fees)" if event.get("fees_exact") is False else "Net P&L"
         fields.append((label, _money(event["net_pnl"])))
     title = event.get("title") or kind.replace("_", " ").capitalize()
-    return {"title": f"🔴 Oil D live · {title}", "footer": FOOTER,
+    return {"title": f"🔴 {desk} live · {title}", "footer": footer,
             "description": event.get("message"), "fields": fields}
 
 
-class OilLivePublisher:
-    def __init__(self, api, posts, publisher, guild_id):
-        self.api, self.posts, self.publisher, self.guild_id = api, posts, publisher, guild_id
+class LivePublisher:
+    def __init__(self, load, posts, publisher, guild_id, *, route, cursors, card):
+        self.load, self.posts, self.publisher, self.guild_id = load, posts, publisher, guild_id
+        self.route, self.cursors, self.card = route, cursors, card
 
     async def tick(self):
-        route = next((r for r in self.posts.desk_routes(ROUTE, CURSORS) if r["guild_id"] == self.guild_id), None)
+        route = next((r for r in self.posts.desk_routes(self.route, self.cursors) if r["guild_id"] == self.guild_id), None)
         if not route or route["event_id"] is None:
             return
-        feed = await self.api.oil_live("/events", after=route["event_id"], limit=25)
+        feed = await self.load("/events", after=route["event_id"], limit=25)
         for event in feed["events"]:
             if event["kind"] != "order_prepared" and event.get("state") != "sending":
-                publication_id = f"{ROUTE}:{event['id']}@{route['channel_id']}"
+                publication_id = f"{self.route}:{event['id']}@{route['channel_id']}"
                 await self.publisher.deliver(route, {"publication_id": publication_id, "revision": 1,
-                                                     "payload": event_card(event)})
-            self.posts.advance_desk(CURSORS, self.guild_id, event["id"])
+                                                     "payload": self.card(event)})
+            self.posts.advance_desk(self.cursors, self.guild_id, event["id"])
+
+
+class OilLivePublisher(LivePublisher):
+    def __init__(self, api, posts, publisher, guild_id):
+        super().__init__(lambda *args, **kwargs: api.oil_live(*args, **kwargs), posts, publisher, guild_id,
+                         route=ROUTE, cursors=CURSORS, card=event_card)
+
+
+async def send_live_chart(interaction, load, time, *, desk, filename):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    data = await load("/chart", time=time)
+    if not data["available"]:
+        await interaction.followup.send(data["message"], ephemeral=True)
+        return
+    png = await asyncio.to_thread(oil_live_graph, data, title=f"{desk} live · realized performance")
+    note = (f"Starting budget **{_money(data['starting_budget'])}** · Realized balance "
+            f"**{_money(data['balance'])}** · Pilot P&L **{_money(data['pilot_pnl'])}**\n"
+            f"This range ({time}) · {_money(data['range_pnl'])} realized across {data['closed_in_range']} closes.")
+    if data["estimated_fees_count"]:
+        note += "\nSome closed trades use estimated fees."
+    if data["open_trade"]:
+        note += "\nAn active trade is awaiting its final result."
+    if data["budget_source"] == "legacy_heartbeat":
+        note += "\nLegacy journal uses the worker’s recorded pilot budget as its starting value."
+    await interaction.followup.send(content=note, file=discord.File(png, filename=filename),
+                                    ephemeral=True)
 
 
 class OilLivePermissionRequired(app_commands.CheckFailure):
@@ -237,23 +264,7 @@ def register_oil_live_commands(bot):
     @app_commands.check(live_admin)
     async def chart(interaction: discord.Interaction,
                     time: Literal["1h", "6h", "12h", "24h", "7d", "30d", "all"] = "24h"):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await bot.api.oil_live("/chart", time=time)
-        if not data["available"]:
-            await interaction.followup.send(data["message"], ephemeral=True)
-            return
-        png = await asyncio.to_thread(oil_live_graph, data)
-        note = (f"Starting budget **{_money(data['starting_budget'])}** · Realized balance "
-                f"**{_money(data['balance'])}** · Pilot P&L **{_money(data['pilot_pnl'])}**\n"
-                f"This range ({time}) · {_money(data['range_pnl'])} realized across {data['closed_in_range']} closes.")
-        if data["estimated_fees_count"]:
-            note += "\nSome closed trades use estimated fees."
-        if data["open_trade"]:
-            note += "\nAn active trade is awaiting its final result."
-        if data["budget_source"] == "legacy_heartbeat":
-            note += "\nLegacy journal uses the worker’s recorded pilot budget as its starting value."
-        await interaction.followup.send(content=note, file=discord.File(png, filename="oil-live-chart.png"),
-                                        ephemeral=True)
+        await send_live_chart(interaction, bot.api.oil_live, time, desk="Oil D", filename="oil-live-chart.png")
 
     @group.command(name="off", description="Pause new Oil D live entries")
     @app_commands.check(live_admin)

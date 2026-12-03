@@ -79,16 +79,16 @@ def _timestamp(value: str) -> float:
         raise VenueError("Invalid venue timestamp") from None
 
 
-def _window_end(slug: str) -> float:
-    slug_match = WTI_SLUG.fullmatch(slug)
+def _window_end(slug: str, *, pattern=WTI_SLUG, product="WTI") -> float:
+    slug_match = pattern.fullmatch(slug)
     if not slug_match:
-        raise VenueError("Live orders are limited to WTI 15-minute markets")
+        raise VenueError(f"Live orders are limited to {product} 15-minute markets")
     try:
         start = datetime.strptime(slug_match[1], "%Y-%m-%d-%H%Mz").replace(tzinfo=timezone.utc)
     except ValueError:
-        raise VenueError("Invalid WTI market window") from None
+        raise VenueError(f"Invalid {product} market window") from None
     if start.minute % 15 != 0:
-        raise VenueError("Invalid WTI market window")
+        raise VenueError(f"Invalid {product} market window")
     return start.timestamp() + 900
 
 
@@ -207,6 +207,14 @@ def _with_execution_totals(order: LiveOrder, executions: list) -> LiveOrder:
 
 
 class LiveVenue:
+    _slug_pattern = WTI_SLUG
+    _symbol = "wti"
+    _product = "WTI"
+    _asset_class = None
+
+    def _window_end(self, slug: str) -> float:
+        return _window_end(slug, pattern=self._slug_pattern, product=self._product)
+
     def __init__(self, client: httpx.AsyncClient, key_id: str, secret_key: str, clock=time.time):
         if not key_id or not key_id.isascii() or any(c.isspace() for c in key_id):
             raise VenueError("Invalid Polymarket US key ID")
@@ -226,8 +234,8 @@ class LiveVenue:
                 raise VenueError("Unsupported live write route")
             slug = payload.get("marketSlug") if isinstance(payload, dict) else None
             if not isinstance(slug, str) or (path == "/v1/orders" and key is None):
-                raise VenueError("Live write requires its WTI market and order identity")
-            _window_end(slug)
+                raise VenueError(f"Live write requires its {self._product} market and order identity")
+            self._window_end(slug)
         headers = {}
         error_type = AmbiguousOrder if method == "POST" else VenueError
         base = MARKET_BASE if public else TRADING_BASE
@@ -266,21 +274,22 @@ class LiveVenue:
         return data
 
     async def market(self, slug: str) -> MarketRules:
-        closes_at = _window_end(slug)
+        closes_at = self._window_end(slug)
         raw = (await self._request("GET", f"/v1/market/slug/{slug}", public=True)).get("market")
         if not isinstance(raw, dict) or raw.get("slug") != slug:
-            raise VenueError("WTI market metadata does not match the requested window")
+            raise VenueError(f"{self._product} market metadata does not match the requested window")
         terms = raw.get("assetPriceTerms") or {}
         asset = terms.get("asset") if isinstance(terms, dict) else None
         if (not isinstance(asset, dict) or terms.get("marketType") != "ASSET_PRICE_MARKET_TYPE_UP_DOWN"
-                or asset.get("symbol") != "wti" or terms.get("horizon") != "15m"
+                or asset.get("symbol") != self._symbol or terms.get("horizon") != "15m"
+                or (self._asset_class is not None and asset.get("assetClass") != self._asset_class)
                 or _timestamp(terms.get("windowEnd")) != closes_at
                 or _timestamp(terms.get("windowStart")) != closes_at - 900):
-            raise VenueError("Venue metadata is not for the expected WTI 15-minute window")
+            raise VenueError(f"Venue metadata is not for the expected {self._product} 15-minute window")
         minimum = _amount(raw.get("minimumTradeQty"))
         tick = _amount(raw.get("orderPriceMinTickSize"))
         if minimum <= ZERO or not ZERO < tick < ONE:
-            raise VenueError("Invalid WTI market increments")
+            raise VenueError(f"Invalid {self._product} market increments")
         status = raw.get("status", "")
         return MarketRules(slug, minimum, tick, status, closes_at)
 
@@ -333,10 +342,10 @@ class LiveVenue:
         self, *, slug: str, side: str, action: str, quantity: Decimal, price: Decimal, key: str,
         expires_at: float | None = None,
     ) -> LiveOrder:
-        closes_at = _window_end(slug)
+        closes_at = self._window_end(slug)
         now = self._clock()
         if not closes_at - 900 <= now < closes_at or (expires_at is not None and not now < expires_at <= closes_at):
-            raise VenueError("Order is outside its WTI market deadline")
+            raise VenueError(f"Order is outside its {self._product} market deadline")
         intent = INTENT.get((side, action))
         quantity, price = _amount(quantity), _amount(price)
         wire_quantity = float(quantity)
@@ -376,7 +385,7 @@ class LiveVenue:
         return result
 
     async def cancel(self, order_id: str, slug: str) -> None:
-        _window_end(slug)
+        self._window_end(slug)
         if not ORDER_ID.fullmatch(order_id):
             raise VenueError("Invalid venue order ID")
         await self._request("POST", f"/v1/order/{order_id}/cancel", payload={"marketSlug": slug})

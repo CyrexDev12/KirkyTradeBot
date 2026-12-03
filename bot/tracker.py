@@ -1,6 +1,6 @@
 """Chief Beef Kirkey: the tracker that follows every other bot.
 
-It reads ``/api/tracker`` for the gold, oil, and natural gas paper desks and
+It reads ``/api/tracker`` for the oil and natural gas paper desks and
 
 * posts a **trade feed** to its channel: every new open and every win / loss / out /
   take-profit / stop, across all bots, batched into one card per poll;
@@ -224,8 +224,7 @@ class ChiefPublisher:
                 self.store.set_report(g, slot)
 
 
-BOTS = [("gold", "🥇 Gold Up/Down"),
-        ("oil-A", "🛢️ Oil A · Random walk"), ("oil-B", "🛢️ Oil B · Fast volatility"),
+BOTS = [("oil-A", "🛢️ Oil A · Random walk"), ("oil-B", "🛢️ Oil B · Fast volatility"),
         ("oil-C", "🛢️ Oil C · Trend follower"), ("oil-D", "🛢️ Oil D · Market blend"), ("oil-E", "🛢️ Oil E · News-aware"),
         ("gas-A", "🔥 Gas A · Random walk"), ("gas-B", "🔥 Gas B · Fast volatility"),
         ("gas-C", "🔥 Gas C · Trend follower"), ("gas-D", "🔥 Gas D · Market blend"), ("gas-E", "🔥 Gas E · News-aware")]
