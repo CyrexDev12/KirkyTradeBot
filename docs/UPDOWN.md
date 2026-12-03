@@ -1,5 +1,7 @@
 # Polymarket Up/Down 15-minute paper bot
 
+The crypto Up/Down desk is retired from Azure and Discord. Its journal is retained for historical analysis. The Gold and energy desks still use the shared engine.
+
 **PAPER_ONLY.** The bot reads public market data and simulates fills against the live book. It never places, cancels or changes a real order. All Polymarket reads go through `backend.trading.venue.ReadOnlyVenueClient`. That client allows GET requests on listed routes only.
 
 ## What it trades

@@ -94,10 +94,10 @@ You do not need to enter or reset the Discord token. The updater reads the exist
 - The source archive includes a SHA-256 manifest and LF endings for shell scripts. After extraction, source directories receive mode `0755` so the container's nonroot user can read nested packages. Private staging directories and secrets keep their restricted permissions. It excludes local credentials, cached data, and virtual environments.
 - New images build while the old services remain online. Before stopping them, the updater checks imports, initializes the WTI and natural gas desks with their default settings on disposable storage, and verifies that the Discord image can render a graph without a display.
 - If an Oil D live worker is already installed, the updater checks that it has paused new entries and resolved any active trade before stopping services. See [how to pause the pilot](../docs/OIL_LIVE.md#pausing-and-updating).
-- The updater stops the old services briefly to create consistent compressed backups of both named volumes, including SQLite journals, paper-account data, predictions, and Discord delivery records. Backup time depends on data size.
+- The updater stops the old services to create consistent compressed backups of both named volumes, including SQLite journals, paper-account data, predictions, and Discord delivery records. Backup time depends on data size. The release retires the NFL paper trading worker, BTC spot paper worker, and Crypto Up/Down worker.
 - Application source and containers are replaced while the `.env` file, `.secrets` directory, `nfl-fair-value_predictions` volume, and `nfl-fair-value_bot-state` volume are retained. Existing forecasts, channel settings, alert history, and paper balances are not reset.
-- The backend and bot return first. A new model version triggers an immediate gradient model rebuild and versioned paper-model calibration. The updater waits for the current winner calibration and builds current gradient and Monte Carlo uncertainty profiles before starting the paper worker. This step can take several minutes. Prior forecasts and calibration artifacts stay available to the previous release during recovery.
-- The eight existing services must become healthy. The updater verifies bot authentication, the BTC, Up/Down, Gold, WTI, natural gas, and parlay API routes, and registration of the player forecast, weekly picks, and graph endpoints. It checks the authenticated live status endpoint before starting `wti-live-worker`.
+- The backend, bot, parlay worker, and other paper desks return first. The parlay worker builds NFL boards from schedule data and pregame models, writing to the existing Discord outbox. For a new model version the updater keeps current gradient and Monte Carlo uncertainty profiles available. This step can take several minutes.
+- The updater verifies bot authentication, the Gold, WTI, natural gas, and parlay API routes, and registration of the player forecast, weekly picks, and graph endpoints. It checks the authenticated Oil D endpoints before starting `wti-live-worker`.
 - If activation fails, the updater attempts to restore the old source and saved image versions automatically. It retains live data; it does not roll back Discord delivery history or erase new paper-ledger records. Data backups remain available for manual recovery. Database changes in this release are additive. Future incompatible schema migrations require a separate recovery plan.
 
 Backups are under `~/nfl-backups/<release-id>` on the VM, with private directory permissions. Keep enough free disk space for the new images, a copy of both data volumes, and the previous release. Old images and backups are retained rather than deleted automatically. A backup on the same VM protects an application update; copy it off the VM if you need recovery from disk or VM loss.
@@ -106,53 +106,39 @@ Docker volumes persist independently of containers. Avoid `docker compose down -
 
 ## Verify and configure Discord
 
-The last container table should show `backend`, `bot`, `paper-worker`, `crypto-worker`, `updown-worker`, `gold-worker`, `wti-worker`, and `natgas-worker` as **healthy** and `wti-live-worker` as running, followed by `Update complete`.
+The last container table should show `backend`, `bot`, `parlay-worker`, `gold-worker`, `wti-worker`, `natgas-worker`, and `wti-live-worker` as **healthy**, followed by `Update complete`.
 
 In Discord, run:
 
 ```text
 /botstatus
-/health
-/account
 /weeklymatchup
 /parlay
-/crypto-account
-/crypto-trades
-/crypto-stats
-/updown-account
-/updown-stats
 /gold-account
 /gold-stats
 /player-stats player:Josh Allen stat:passing
 /pygraph dataset:team-points subject:BUF
 ```
 
-`/account` should show `PAPER_ONLY` and $100 on the first initialization, or the existing paper balance on later updates. `/health` reports the worker timestamp and any market-data errors. Container health confirms running processes; it does not guarantee that every upstream feed or model is ready.
+`/parlay` shows the current pregame board when one is available. The worker's heartbeat is in `/data/trading/parlay.health.json`, with separate timestamps for liveness and the last completed board check.
 
-The initial paper plan waits for the 30-minute results-ingestion grace period and then scans the week's markets, including alternative totals. HTTP `429` responses delay this scan while the client honors the server's retry delay. `last_planning_run` remains empty until a plan is saved. The updated `/health` shows the planning stage, games completed, and books received; the worker log reports progress after each game and when the plan is published. A separate heartbeat keeps updating during network waits, while `last_loop` continues to mean a completed worker cycle. Persistent loop errors still fail container health. Each market book is fetched once per planning pass and shared by its two outcomes; activation always fetches a fresh book. A completed plan can legitimately contain zero qualifying trades.
-
-As a member with **Manage Server**, run the following once, choosing existing text channels in Discord. Previously configured channels carry forward. BTC delivery starts with the next entry, exit, or skip. If a weekly board is still active, the bot also posts it in a newly selected parlay channel.
+As a member with **Manage Server**, run the following if you need to choose a parlay destination. If a weekly board is still active, the bot posts it in the newly selected channel.
 
 ```text
-/paper-channels setup crypto:#btc-paper parlay:#nfl-parlays
+/paper-channels set kind:parlay channel:#nfl-parlays
 /paper-channels show
 ```
 
 To change individual destinations, use these commands.
 
 ```text
-/paper-channels set kind:picks channel:#general
-/paper-channels set kind:updates channel:#general
-/paper-channels set kind:reports channel:#general
-/paper-channels set kind:parlay channel:#nfl-parlays
-/paper-channels set kind:crypto channel:#btc-paper
 /paper-channels set kind:gold channel:#gold-paper
 /paper-channels set kind:players channel:#player-stats
 ```
 
 The player board checks for picks every 15 minutes when a player channel is configured. It adds up to ten distinct picks from verified lines before kickoff. The first forecast request may take longer while NFLverse player and team data is downloaded and cached. Container health is independent of sports data and quote availability.
 
-The bot needs View Channel, Send Messages, Embed Links, and Read Message History in each selected channel. The existing `/alerts setup` configuration is preserved; rerun it only if you want to change the channel or timing. Use `/why-no-trades` to inspect why a plan has no qualifying paper trades. A lack of picks alone is not a deployment failure.
+The bot needs View Channel, Send Messages, Embed Links, and Read Message History in each selected channel. Use `/alerts setup` to change an NFL pregame alert channel or its timing.
 
 ## Reconnect, inspect logs, or recover
 
@@ -170,9 +156,9 @@ On the VM:
 ```bash
 cd ~/nfl-fair-value
 sudo docker compose ps -a
-sudo docker compose logs --no-color --tail 100 backend bot paper-worker crypto-worker updown-worker gold-worker wti-worker natgas-worker
+sudo docker compose logs --no-color --tail 100 backend bot parlay-worker gold-worker wti-worker natgas-worker wti-live-worker
 curl -fsS http://127.0.0.1:8000/healthz
-curl -fsS http://127.0.0.1:8000/api/crypto/account
+curl -fsS http://127.0.0.1:8000/api/paper/parlay
 ```
 
 The updater prints a log path such as `~/nfl-upload/update-<release-id>.log`. Run `tail -n 100` on that exact path. The matching `.tar.gz.status` file contains `0` only after success; a nonzero value indicates failure, including an update that restored the old version. If the status file is absent, check the log: the job may still be running. Do not launch another update while one is active.

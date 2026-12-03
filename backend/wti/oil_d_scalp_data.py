@@ -112,7 +112,7 @@ class ScalpData:
             return ScalpReference(index_at, index_price, available_at, *changes)
 
     def record_decision(self, at, window, book, evaluation, reference, reason, *, state=None, inputs=None, config=None,
-                        lookup_timing=None):
+                        lookup_timing=None, book_source="stream", screening_recorded=None):
         """Append one sampled decision and identify the exact book used, including skipped decisions."""
         if not valid_number(at) or not isinstance(reason, str) or not reason:
             raise ValueError("Expected a valid scalp decision time and reason")
@@ -139,11 +139,13 @@ class ScalpData:
             "model_fair_up_b": getattr(evaluation, "fair_up_b", None) if evaluation is not None else None,
             "signal_side": intent.side if intent is not None else None,
             "signal_at": intent.signal_at if intent is not None else None,
-            "book": {"source": "stream", "received_at": book.at, "exchange_at": book.exchange_at,
+            "book": {"source": book_source, "received_at": book.at, "exchange_at": book.exchange_at,
                      "sequence": book.sequence} if book is not None else None,
             "sides": {side: _side_evidence(book, side, fair_up, theta)
                       for side in ("UP", "DOWN")} if book is not None else None,
         }
+        if screening_recorded is not None:
+            payload["screening_recorded"] = screening_recorded
         encoded = json.dumps(payload, default=_encode, allow_nan=False, separators=(",", ":"))
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO decisions(at,slug,strategy_version,reason,payload) VALUES(?,?,?,?,?)",

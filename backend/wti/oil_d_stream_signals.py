@@ -31,6 +31,7 @@ class StreamEvaluation:
     gate: str | None = None
     fair_up: float | None = None
     fair_up_b: float | None = None  # model B (fast volatility) on the same inputs, recorded for comparison
+    book_source: str = "stream"
 
 
 class OilDStreamSignals:
@@ -61,7 +62,7 @@ class OilDStreamSignals:
     def entry_hold(self, window, inputs, now):
         return self.rules.entry_hold(window, now, shock=inputs.last_shock_at, roll=inputs.last_roll_at)
 
-    def evaluate(self, window, inputs):
+    def evaluate(self, window, inputs, *, fallback_book: Book | None = None):
         now = self.clock()
         if not self.is_entry_window(window, now):
             return StreamEvaluation(now, "outside_entry_window")
@@ -75,8 +76,11 @@ class OilDStreamSignals:
         book, halted = self.snapshot(window.slug)
         if halted:
             return StreamEvaluation(now, "market_not_open")
+        book_source = "stream"
         if book is None or not usable(book, now, exchange_max_age=ENTRY_EXCHANGE_MAX_AGE):
-            return StreamEvaluation(now, "fresh_stream_unavailable")
+            if fallback_book is None or not usable(fallback_book, now, exchange_max_age=ENTRY_EXCHANGE_MAX_AGE):
+                return StreamEvaluation(now, "fresh_stream_unavailable")
+            book, book_source = fallback_book, "recorded_rest"
         try:
             fair_up = self.model.model_d(window.price_to_beat, inputs.index_price, window.end - now,
                                          inputs.minute_closes, book, now, window.end)
@@ -94,4 +98,4 @@ class OilDStreamSignals:
                                     balance=SIGNAL_BANKROLL, open_stake=0.0, today_pnl=0.0,
                                     minimum_quantity=window.minimum_quantity)
         return StreamEvaluation(now, decision.reason, decision.intent, decision.decision, book, fair_up=fair_up,
-                                fair_up_b=fair_up_b)
+                                fair_up_b=fair_up_b, book_source=book_source)

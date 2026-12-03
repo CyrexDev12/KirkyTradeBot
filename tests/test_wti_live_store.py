@@ -1,7 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from decimal import Decimal
 
-from backend.wti.live_store import LiveStore, live_path
+from backend.wti.live_store import LiveStore, live_path, trade_history
 
 
 ENTRY = {"side": "UP", "quantity": Decimal("2.5"), "price": Decimal("0.405")}
@@ -121,3 +122,41 @@ def test_live_account_has_one_active_entry_and_one_entry_per_window(tmp_path):
     store.close_trade(trade["id"], 1005, "closed")
     assert store.claim_entry(signal(store, 1006), "duplicate-window", 1008, ENTRY) is None
     assert store.claim_entry(next_window_signal, "next-window", 1903, ENTRY) is not None
+
+
+def test_trade_history_limits_filled_entries_after_excluding_unfilled_attempts(tmp_path):
+    path = live_path(tmp_path)
+    assert trade_history(path) == {"mode": "LIVE", "available": False, "trades": []}
+    assert not path.exists()
+    store = LiveStore(path)
+    assert trade_history(path) == {"mode": "LIVE", "available": True, "trades": []}
+
+    def entry(start):
+        return store.claim_entry(signal(store, start + 1, start), f"secret-{start}", start + 2, ENTRY)
+
+    for start in range(900, 10_000, 900):
+        order = entry(start)
+        store.update_order(order["id"], "ORDER_STATE_CANCELED", start + 4, f"venue-{start}",
+                           {"filled": "1.25", "average_price": ".39"})
+        if start == 9900:
+            store.record_fill(order["id"], "true-entry-time", start + 3.5, "1.25", ".39", ".02")
+        store.close_trade(order["trade_id"], start + 500, "CLOSED", {"net_pnl": ".04"})
+
+    empty = entry(10_800)
+    store.update_order(empty["id"], "ORDER_STATE_CANCELED", 10_804, "venue-empty", {"filled": "0"})
+    store.close_trade(empty["trade_id"], 10_805, "NO_FILL")
+    active = entry(11_700)
+    store.update_order(active["id"], "ORDER_STATE_PARTIALLY_FILLED", 11_704, "venue-active", {"filled": ".125"})
+
+    data = trade_history(path)
+    assert [row["slug"] for row in data["trades"]] == ["wti-15m-11700"] + [
+        f"wti-15m-{start}" for start in range(9900, 1800, -900)
+    ]
+    opened, closed = data["trades"][:2]
+    assert opened == {"slug": "wti-15m-11700", "side": "UP", "state": "active", "net_pnl": None,
+                      "entry_at": datetime.fromtimestamp(11_702, timezone.utc).isoformat(),
+                      "filled_quantity": "0.125", "average_price": None}
+    assert closed == {"slug": "wti-15m-9900", "side": "UP", "state": "closed", "net_pnl": "0.04",
+                      "entry_at": datetime.fromtimestamp(9903.5, timezone.utc).isoformat(),
+                      "filled_quantity": "1.25", "average_price": "0.39"}
+    assert trade_history(path, limit=2)["trades"] == [opened, closed]

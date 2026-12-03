@@ -226,22 +226,23 @@ def test_channel_filter_applies_before_pending_limit(tmp_path):
 
 
 def test_public_parlay_and_scoped_delivery_endpoints(tmp_path, monkeypatch):
-    from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from backend.app import app
     from backend.trading import api
 
     store = Store(tmp_path / "paper.sqlite3")
     monkeypatch.setattr(api, "_store", store)
     monkeypatch.setattr(api, "operator_token", lambda: "test-operator")
-    app = FastAPI()
-    app.include_router(api.router)
     client = TestClient(app)
+    assert client.get("/api/paper/account").status_code == 404
+    assert client.get("/api/crypto/account").status_code == 404
+    assert client.get("/api/updown/account").status_code == 404
     assert client.get("/api/paper/parlay").json()["card"] is None
     card = {"title": "Weekly parlay", "status": "ready", "expires_at": "2090-01-01T00:00:00+00:00"}
     store.enqueue([{"publication_id": "parlay:2026:11", "kind": "weekly_parlay", "channel": "parlay", "payload": card},
                    {"publication_id": "weekly:test", "kind": "weekly_plan", "channel": "picks", "payload": {}}], FRIDAY)
     assert client.get("/api/paper/parlay").json()["card"] == card
-    path = "/api/paper/outbox/pending?channels=parlay&channels=reports"
+    path = "/api/paper/outbox/pending?channels=picks"
     assert client.get(path).status_code == 403
     result = client.get(path, headers={"X-Paper-Operator-Token": "test-operator"}).json()
     assert [p["publication_id"] for p in result["publications"]] == ["parlay:2026:11"]

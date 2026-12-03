@@ -52,6 +52,43 @@ def _row(row, *fields):
     return data
 
 
+def trade_history(path: Path, limit: int = 10) -> dict:
+    """Read the latest acknowledged live entries without opening the ledger for writes."""
+    result = {"mode": "LIVE", "available": False, "trades": []}
+    if not path.is_file():
+        return result
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not {"trades", "orders"}.issubset(tables):
+            return result
+        fill_time = "NULL"
+        if "fills" in tables:
+            fill_time = """(SELECT min(f.at) FROM fills f
+                            WHERE f.order_id=o.id AND CAST(f.quantity AS REAL)>0)"""
+        rows = db.execute(f"""
+            SELECT t.slug, t.state, json_extract(o.request,'$.side') AS side,
+                   coalesce({fill_time},o.created_at) AS entry_at,
+                   json_extract(o.payload,'$.filled') AS filled_quantity,
+                   json_extract(o.payload,'$.average_price') AS average_price,
+                   json_extract(t.payload,'$.net_pnl') AS net_pnl,
+                   json_extract(t.payload,'$.fees_exact') AS fees_exact
+            FROM trades t JOIN orders o ON o.trade_id=t.id AND o.kind='entry'
+            WHERE CAST(json_extract(o.payload,'$.filled') AS REAL)>0
+            ORDER BY t.created_at DESC,t.id DESC LIMIT ?
+        """, (limit,)).fetchall()
+    result["available"] = True
+    result["trades"] = [{"slug": row["slug"], "side": row["side"], "entry_at": _iso(row["entry_at"]),
+                         "filled_quantity": _decimal(row["filled_quantity"]),
+                         "average_price": _decimal(row["average_price"]) if row["average_price"] is not None else None,
+                         "state": row["state"].lower(),
+                         "net_pnl": _decimal(row["net_pnl"]) if row["net_pnl"] is not None else None,
+                         **({"fees_exact": False} if row["net_pnl"] is not None and row["fees_exact"] == 0 else {})}
+                        for row in rows]
+    return result
+
+
 class LiveStore:
     def __init__(self, path):
         self.path = Path(path)

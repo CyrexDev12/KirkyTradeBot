@@ -3,13 +3,13 @@ from contextlib import closing
 from decimal import Decimal
 import json
 import sqlite3
-from dataclasses import replace
+from dataclasses import asdict, replace
 from threading import Event as ThreadEvent
 from types import SimpleNamespace
 
 import pytest
 from backend.updown.strategy import Book, Window
-from backend.wti.oil_d_paper import ENTRY_TRANSPORT_SECONDS, OilDPaper
+from backend.wti.oil_d_paper import ENTRY_TRANSPORT_SECONDS, OilDPaper, paper_scalp_policy
 from backend.wti.oil_d_quote_coverage import QuoteCoverage, report as coverage_report
 from backend.wti.oil_d_scalp import POLICIES
 from backend.wti.oil_d_scalp_data import MAX_REFERENCE_AGE, ScalpData
@@ -339,9 +339,41 @@ def test_entry_skip_posts_once_and_activity_includes_no_trade_decisions(tmp_path
     activity = [item for item in notices if item["kind"] == "activity_update"]
     assert len(activity) == 1
     assert activity[0]["entries_allowed"]
-    assert "0 paper orders sent · 1 entry skips" in activity[0]["message"]
+    assert "Orders sent 0 · Entries filled 0 · Skipped signals 1" in activity[0]["message"]
     assert "2 sampled entry checks · 1 skipped checks" in activity[0]["message"]
     assert "fresh_stream_unavailable ×1" in activity[0]["message"]
+    assert activity[0]["latest_trade"] is None
+
+
+def test_activity_reports_baseline_fills_after_their_interval(tmp_path):
+    store = paper_store(tmp_path)
+    order = {"reserved_amount": "5", "side": "UP"}
+    assert store.send(WINDOW, 1000, 1002, order)
+    fill = {**order, "entry": {"arrival_at": 1003, "filled_quantity": "1", "average_price": "0.50"}}
+    assert store.update(store.active(), 1003, "open", fill)
+    assert store.update(store.active(), 1004, "closed", {**fill, "net_pnl": "0.20"})
+    store.skip("skipped-signal", 1010, 1015, "fresh_book_unavailable")
+
+    next_window = replace(WINDOW, slug="wti-15m-next", start=1800, end=2700)
+    assert store.send(next_window, 1800, 1802, order)
+    assert store.update(store.active(), 1803, "no_fill", {**order, "entry": {"filled_quantity": "0"}})
+    store.heartbeat(1900, True, None)
+    assert store.activity(1900) == 2800
+    assert store.activity(2799) == 2800
+    assert store.activity(2800) == 3700
+
+    first, second = [item for item in events(store.path)["events"] if item["kind"] == "activity_update"]
+    assert first["period_since"] == "1970-01-01T00:16:40+00:00"
+    assert "Orders sent 2 · Entries filled 1 · Skipped signals 1 · Trades closed 1" in first["message"]
+    assert second["period_since"] == "1970-01-01T00:31:40+00:00"
+    assert "Orders sent 0 · Entries filled 0 · Skipped signals 0 · Trades closed 0" in second["message"]
+    assert first["baseline_totals"] == second["baseline_totals"] == {
+        "orders_sent": 2, "filled_entries": 1, "closed_trades": 1, "skipped_signals": 1,
+    }
+    assert first["latest_trade"] == second["latest_trade"] == {
+        "slug": WINDOW.slug, "side": "UP", "entry_at": "1970-01-01T00:16:43+00:00",
+        "filled_quantity": "1", "average_price": "0.50", "state": "closed", "net_pnl": "0.20",
+    }
 
 
 def test_scalp_baseline_rejects_unresolved_paper_and_live_accounts(tmp_path):
@@ -747,5 +779,132 @@ def test_v2_paper_worker_buys_on_fresh_reference_without_a_move_and_holds_to_set
         await runner.tick()
         assert store.active() is None
         assert store.realized() > Decimal(".45")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("configured_age", "screen_age", "screened", "sent"), [
+    (None, 3.2, False, False),
+    ("4", 3.2, True, True),
+    ("4", 3.7, True, False),
+])
+def test_v2_paper_reference_age_override_applies_to_screening_and_confirmation(
+        tmp_path, monkeypatch, configured_age, screen_age, screened, sent):
+    if configured_age is None:
+        monkeypatch.delenv("WTI_PAPER_REFERENCE_MAX_AGE", raising=False)
+    else:
+        monkeypatch.setenv("WTI_PAPER_REFERENCE_MAX_AGE", configured_age)
+    _, _, store, create_runner, quote, _ = scenario(tmp_path)
+    expected_age = 3.0 if configured_age is None else 4.0
+    runner = create_runner()
+    runner.policy = paper_scalp_policy("scalp-v2")
+    assert runner.policy.max_reference_age == expected_age
+    assert POLICIES["scalp-v2"].max_reference_age == 3.0
+    assert paper_scalp_policy("scalp-v1") == POLICIES["scalp-v1"]
+
+    reference_at = 1000 - screen_age
+    publish_shadow_inputs(tmp_path, ShadowInputs(1000, reference_at + .1, 81.0, (80.0,) * 121, None, None))
+    runner.scalp_data = ScalpData(tmp_path, runner.policy.version)
+    runner.scalp_data.record_reference([(reference_at, 81.0)], available_at=1000)
+
+    async def unexpected_rest_book(slug):
+        pytest.fail(f"Fresh WebSocket book should make REST unnecessary for {slug}")
+
+    runner.quote_feed = SimpleNamespace(book=unexpected_rest_book)
+
+    async def exercise():
+        quote(1000, bid=.49)
+        await runner.tick()
+        assert (runner.pending is not None) == screened
+        if not screened:
+            assert store.active() is None
+            return
+
+        _, intent = runner.pending
+        assert intent.limit == Decimal(".90")
+        assert intent.ready_at == 1000.5
+        quote(intent.ready_at, bid=.49)
+        await runner.tick()
+        order = store.active()
+        assert (order is not None) == sent
+        if not sent:
+            assert runner.last_rejection == "scalp_reference_stale"
+            return
+
+        payload = order["payload"]
+        assert Decimal(str(payload["limit"])) == Decimal(".90")
+        assert payload["scalp_config"]["max_reference_age"] == expected_age
+        assert payload["wti_reference_age_seconds_at_send"] == pytest.approx(intent.ready_at - reference_at)
+        quote(payload["arrival_due"], bid=.49)
+        await runner.tick()
+        assert Decimal(store.active()["payload"]["entry"]["filled_quantity"]) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("case", "reason", "book_source", "recorded_result"), [
+    ("fresh_rest", "scalp_candidate", "recorded_rest", "usable"),
+    ("fresh_stream", "scalp_candidate", "stream", None),
+    ("stale_rest", "fresh_stream_unavailable", None, "exchange_stale"),
+    ("entry_stale_rest", "scalp_stale_book", "recorded_rest", "usable"),
+    ("reference_stale", "fresh_stream_unavailable", None, "reference_stale"),
+    ("gap", "fresh_stream_unavailable", None, "recorded_gap"),
+])
+def test_v2_screening_uses_existing_rest_record_without_a_request(
+        tmp_path, case, reason, book_source, recorded_result):
+    now, _, store, create_runner, quote, _ = scenario(tmp_path)
+    runner = create_runner()
+    runner.policy = POLICIES["scalp-v2"]
+    data = ScalpData(tmp_path, runner.policy.version)
+    ref_at = 996.95 if case == "reference_stale" else 1000
+    data.record_reference([(ref_at, 81)], available_at=1000)
+    runner.scalp_data = data
+    tape = Tape(tape_path(tmp_path))
+    exchange_age = {"stale_rest": 16, "entry_stale_rest": 6}.get(case, .2)
+    book = Book(((.49, 10),), ((.50, 10),), 999.9, 1000 - exchange_age, requested_at=999.8)
+    tape.append(WINDOW.slug, book.at, "rest", "book", asdict(book))
+    if case == "fresh_rest":
+        future = replace(book, at=1000.2, exchange_at=1000.1, requested_at=1000.1,
+                         yes_bids=((.91, 10),), yes_offers=((.92, 10),))
+        tape.append(WINDOW.slug, future.at, "rest", "book", asdict(future))
+    elif case == "gap":
+        tape.append(WINDOW.slug, 999.95, "rest", "gap", {})
+
+    async def unexpected_rest_book(slug):
+        pytest.fail(f"Unexpected screening or pre-ready HTTP request for {slug}")
+
+    runner.quote_feed = SimpleNamespace(book=unexpected_rest_book)
+
+    async def exercise():
+        if case == "fresh_stream":
+            quote(1000, bid=.49)
+        await runner.tick()
+        with closing(sqlite3.connect(data.path)) as db:
+            strategy, recorded_reason, raw = db.execute(
+                "SELECT strategy_version, reason, payload FROM decisions"
+            ).fetchone()
+        assert (strategy, recorded_reason) == ("scalp-v2", reason)
+        payload = json.loads(raw)
+        assert (payload["book"] or {}).get("source") == book_source
+        assert payload.get("screening_recorded") == recorded_result
+        assert payload.get("screening_rest") is None
+
+        if reason != "scalp_candidate":
+            assert runner.pending is None
+            for _ in range(3):
+                now[0] += .2
+                await runner.tick(book_changed=True)
+            assert store.active() is None
+        else:
+            _, intent = runner.pending
+            assert intent.limit == Decimal(".90")
+            if case == "fresh_rest":
+                assert (intent.signal_book_at, intent.signal_book_exchange_at) == (book.at, book.exchange_at)
+                now[0] = intent.ready_at
+                await runner.tick()
+                assert store.active() is None
+                quote(intent.ready_at + .1, bid=.49)
+                await runner.tick()
+                assert store.active()["payload"]["quote_source_at_send"] == "stream"
 
     asyncio.run(exercise())

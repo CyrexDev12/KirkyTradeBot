@@ -184,11 +184,10 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
         bot = NFLBot(API(payload),Store(tmp_path/"bot.db"),12,123)
         commands = {c.name:c for c in bot.tree.get_commands()}
         assert set(commands) == {"weeklymatchup","matchup","nextgame","botstatus","help","alerts",
-                                 "picks","trade","account","performance","why-no-trades","health",
-                                 "paper-pause","paper-resume","paper-channels","parlay","crypto-account","crypto-trades","crypto-stats",
-                                 "updown-account","updown-trades","updown-stats",
+                                 "paper-channels","parlay",
                                  "gold-account","gold-results","gold-stats","gold-picks","chiefkirkey","oil","oil-live",
-                                 "oilpaperlivetest","oilpaperlivetestchannel","gas","player-stats","pygraph"}
+                                 "oilpaperlivetest","oilpaperlivetestchannel","oillivepapertradehistory",
+                                 "oillivepapertradehistroy","oillivetradehistory","gas","player-stats","pygraph"}
         assert bot.intents.value == 1
         for command in commands.values():
             command.to_dict(bot.tree)
@@ -199,7 +198,12 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
         channel_setup = commands["paper-channels"].get_command("set")
         with pytest.raises(discord.app_commands.MissingPermissions):
             channel_setup.checks[0](SimpleNamespace(permissions=discord.Permissions.none()))
-        assert {c.value for c in channel_setup.parameters[0].choices} == {"picks", "updates", "reports", "parlay", "crypto", "gold", "players", "chief", "oil", "gas"}
+        assert {c.value for c in channel_setup.parameters[0].choices} == {"parlay", "gold", "players", "chief", "oil", "gas"}
+        interaction = SimpleNamespace(response=AsyncMock())
+        await commands["help"].callback(interaction)
+        help_text = interaction.response.send_message.await_args.args[0]
+        assert "/parlay" in help_text and "/weeklymatchup" in help_text
+        assert all(command not in help_text for command in ("/performance", "/crypto-trades", "/updown-trades"))
         live = commands["oil-live"]
         assert {c.name for c in live.commands} == {"channel", "status", "chart", "off"}
         paper_test = commands["oilpaperlivetest"]
@@ -331,7 +335,7 @@ def test_crypto_cards_distinguish_planned_loss_and_profit_from_realized_results(
     assert "75%" in dict(crypto_trade_card(closed)["fields"])["📒 Running record"]
 
 
-def test_parlay_and_crypto_commands_use_isolated_feeds(payload, tmp_path):
+def test_parlay_command_reads_weekly_board(payload, tmp_path):
     async def check():
         guild_id = 12
         api = API(payload)
@@ -349,30 +353,7 @@ def test_parlay_and_crypto_commands_use_isolated_feeds(payload, tmp_path):
         await bot.tree.get_command("parlay").callback(interaction)
         api.paper.assert_awaited_once_with("/parlay")
         assert interaction.followup.send.await_args.kwargs["embed"].title == "Week 11 parlay"
-        crypto_kind = discord.app_commands.Choice(name="crypto", value="crypto")
-        api.crypto = AsyncMock(return_value={"latest_id": 10})
-        await cmd.callback(interaction, crypto_kind, channel)
         assert bot.paper_posts.configured_nfl_routes() == ["parlay"]
-        assert bot.paper_posts.crypto_routes() == [{"guild_id": guild_id, "channel_id": 88, "event_id": 10}]
-
-        api.crypto.return_value = {"balance": 99.92, "starting_balance": 100, "available_cash": 99.92,
-                                   "realized_pnl": -0.08, "closed_trades": 1, "open_trade": None}
-        await bot.tree.get_command("crypto-account").callback(interaction)
-        api.crypto.assert_awaited_with("/account")
-        result = interaction.followup.send.await_args.kwargs["embed"]
-        assert "BTC paper account" in result.title and "$99.92" in result.description
-        api.crypto.return_value = {"trades": [{"slot_at": "2026-11-20T13:30:00+00:00", "status": "SKIPPED",
-                                               "reason": "conflicting trend"}]}
-        await bot.tree.get_command("crypto-trades").callback(interaction)
-        api.crypto.assert_awaited_with("/trades", limit=10)
-        assert "conflicting trend" in interaction.followup.send.await_args.kwargs["embed"].description
-        api.crypto.return_value = {"closed_trades": 0, "wins": 0, "losses": 0, "flats": 0,
-                                   "win_rate": None, "skipped": 3, "net_pnl": 0, "patterns": [],
-                                   "learning": {"min_trades": 20}}
-        await bot.tree.get_command("crypto-stats").callback(interaction)
-        api.crypto.assert_awaited_with("/stats")
-        stats = interaction.followup.send.await_args.kwargs["embed"]
-        assert "3 skipped" in stats.description and "first paper trade" in stats.description
     asyncio.run(check())
 
 
@@ -408,13 +389,13 @@ def test_sports_only_api_does_not_fetch_markets(payload,monkeypatch):
     assert client.get("/api/games/missing/forecast").status_code == 404
 
 
-def test_channel_setup_checks_both_destinations_and_keeps_cursor(payload, tmp_path):
+def test_channel_setup_checks_parlay_destination_and_hides_legacy_routes(payload, tmp_path):
     async def check():
         api = API(payload)
-        api.crypto = AsyncMock(return_value={"latest_id": 15})
         bot = NFLBot(api, Store(tmp_path / "bot.db"), 12, 123)
         group = bot.tree.get_command("paper-channels")
         setup = group.get_command("setup")
+        assert [param.name for param in setup.parameters] == ["parlay"]
         with pytest.raises(discord.app_commands.MissingPermissions):
             setup.checks[0](SimpleNamespace(permissions=discord.Permissions.none()))
         interaction = SimpleNamespace(response=AsyncMock(), followup=AsyncMock(), guild_id=12,
@@ -422,16 +403,18 @@ def test_channel_setup_checks_both_destinations_and_keeps_cursor(payload, tmp_pa
         def channel(number, allowed=True):
             return SimpleNamespace(id=number, mention=f"<#{number}>", guild=SimpleNamespace(id=12),
                                    permissions_for=lambda _: discord.Permissions.all() if allowed else discord.Permissions.none())
-        await setup.callback(interaction, channel(31), channel(32, False))
+        await setup.callback(interaction, channel(32, False))
         assert bot.paper_posts.channels(12) == {}
-        api.crypto.assert_not_called()
-        await setup.callback(interaction, channel(31), channel(32))
-        api.crypto.return_value = {"latest_id": 18}
-        await setup.callback(interaction, channel(41), channel(42))
-        assert bot.paper_posts.crypto_routes() == [{"guild_id": 12, "channel_id": 41, "event_id": 15}]
+        bot.paper_posts.set_channel(12, "crypto", 31)
+        bot.paper_posts.set_channel(12, "picks", 41)
+        await setup.callback(interaction, channel(32))
+        await setup.callback(interaction, channel(42))
+        retired = discord.app_commands.Choice(name="crypto", value="crypto")
+        await group.get_command("set").callback(interaction, retired, channel(51))
+        assert bot.paper_posts.channels(12) == {"crypto": 31, "parlay": 42, "picks": 41}
         await group.get_command("show").callback(interaction)
         output = interaction.response.send_message.await_args.args[0]
-        assert "<#41>" in output and "<#42>" in output
+        assert "<#42>" in output and "<#31>" not in output and "<#41>" not in output
     asyncio.run(check())
 
 
@@ -445,24 +428,30 @@ def test_current_parlay_follows_configured_channel_without_duplicate_posts(tmp_p
         now = datetime.now(timezone.utc)
         item = {"publication_id": "parlay:2026:11", "kind": "weekly_parlay", "channel": "parlay",
                 "revision": 1, "payload": {"title": "Weekly board", "expires_at": (now + timedelta(hours=2)).isoformat()}}
-        store.enqueue([item], now)
+        retired_pick = {"publication_id": "trade:legacy", "kind": "trade_card", "channel": "picks",
+                        "revision": 1, "payload": {"title": "Retired NFL paper trade"}}
+        store.enqueue([item, retired_pick], now)
+
         class API:
             async def paper_outbox(self, channels):
+                assert channels == ["parlay"]
                 return {"publications": store.pending_publications(channels=channels, include_current_parlay=True)}
             async def paper_ack(self, pid, rev, msg, err):
                 store.ack_publication(pid, rev, msg, err, now)
         transport = SimpleNamespace(send=AsyncMock(side_effect=[101, 102, 103]), edit=AsyncMock())
         publisher = PaperPublisher(API(), posts, transport)
+        posts.set_channel(1, "picks", 40)
+        await publisher.tick(channels=["parlay"])
         posts.set_channel(1, "parlay", 50)
-        await publisher.tick()
+        await publisher.tick(channels=["parlay"])
         posts.set_channel(2, "parlay", 60)
-        await publisher.tick()
+        await publisher.tick(channels=["parlay"])
         posts.set_channel(1, "parlay", 70)
-        await publisher.tick()
-        await publisher.tick()
+        await publisher.tick(channels=["parlay"])
+        await publisher.tick(channels=["parlay"])
         assert [call.args[0] for call in transport.send.await_args_list] == [50, 60, 70]
         store.enqueue([{**item, "revision": 2}], now)
-        await publisher.tick()
+        await publisher.tick(channels=["parlay"])
         assert {(c.args[0], c.args[1]) for c in transport.edit.await_args_list} == {(60, 102), (70, 103)}
-        assert not store.pending_publications()
+        assert [p["publication_id"] for p in store.pending_publications()] == ["trade:legacy"]
     asyncio.run(publish())

@@ -8,7 +8,7 @@ from discord import app_commands
 
 from .graphs import oil_live_graph
 from .messages import timestamp
-from .oil_live import OilLivePermissionRequired, price_text
+from .oil_live import OilLivePermissionRequired, price_text, send_trade_history, trade_history_details
 from .paper import _money, channel_issue, publication_embed
 
 logger = logging.getLogger(__name__)
@@ -17,6 +17,7 @@ CURSORS = "oil_paper_test_cursors"
 FOOTER = "PAPER ONLY · Oil D execution test · Simulated orders and fills"
 EVENT_TITLES = {
     "entry_gate": "Entry eligibility changed", "status": "Worker status changed",
+    "activity_update": "Activity update",
     "entry_sent": "Entry order sent", "entry_filled": "Entry filled",
     "entry_partial": "Entry partially filled", "entry_unfilled": "Entry unfilled",
     "entry_unverified": "Entry could not be verified", "exit_filled": "Exit filled",
@@ -72,6 +73,13 @@ def event_card(event):
     fields = []
     if event.get("at"):
         fields.append(("Recorded time", timestamp(event["at"], "f")))
+    if kind == "activity_update" and event.get("period_since"):
+        fields.append(("Activity counted since", timestamp(event["period_since"], "f")))
+    if kind == "activity_update" and (totals := event.get("baseline_totals")):
+        fields.append(("Since paper baseline", f"Orders sent {totals['orders_sent']} · "
+                       f"Entries filled {totals['filled_entries']} · Trades closed {totals['closed_trades']}"))
+    if kind == "activity_update" and (trade := event.get("latest_trade")):
+        fields.append(("Latest filled trade", f"{trade['slug']}\n{trade_history_details(trade)}"))
     for key, label in (("slug", "Contract"), ("side", "Side"), ("quantity", "Contracts")):
         if event.get(key) is not None:
             fields.append((label, _label(event[key])))
@@ -155,6 +163,17 @@ def register_oil_paper_test_commands(bot):
         if not bot.guild_id or interaction.guild_id != bot.guild_id or not interaction.permissions.administrator:
             raise OilLivePermissionRequired("Oil D paper test commands require Administrator in the configured server.")
         return True
+
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.check(admin)
+    async def history(interaction: discord.Interaction):
+        await send_trade_history(interaction, bot.api.oil_paper_test,
+                                 title="Oil D paper test · Trade history", footer=FOOTER)
+
+    description = "See the last 10 filled Oil D execution paper entries"
+    bot.tree.command(name="oillivepapertradehistory", description=description)(history)
+    bot.tree.command(name="oillivepapertradehistroy", description=description)(history)
 
     @bot.tree.command(name="oilpaperlivetestchannel", description="Set the channel for simulated Oil D orders and fills")
     @app_commands.guild_only()

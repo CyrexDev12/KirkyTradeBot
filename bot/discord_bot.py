@@ -14,8 +14,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 from .api import PredictionAPI
-from .crypto import CryptoPublisher, register_crypto_commands
-from .updown import GOLD, UpdownPublisher, register_gold_commands, register_updown_commands
+from .updown import GOLD, UpdownPublisher, register_gold_commands
 from .messages import matchup_embed, timestamp, week_embed
 from .paper import PaperPosts, PaperPublisher, PaperTransport, register_paper_commands
 from .player_stats import PlayerPicksPublisher, register_player_commands
@@ -102,8 +101,6 @@ class NFLBot(discord.Client):
         self.scheduler = AlertScheduler(api, store, DiscordTransport(self))
         self.paper_posts = PaperPosts(store.path)
         self.paper_publisher = PaperPublisher(api, self.paper_posts, PaperTransport(self))
-        self.crypto_publisher = CryptoPublisher(api, self.paper_posts, self.paper_publisher)
-        self.updown_publisher = UpdownPublisher(api, self.paper_posts, self.paper_publisher)
         self.gold_publisher = UpdownPublisher(api, self.paper_posts, self.paper_publisher, GOLD)
         self.player_publisher = PlayerPicksPublisher(api, self.paper_posts, self.paper_publisher)
         self.chief_publisher = ChiefPublisher(api, self.paper_posts, self.paper_publisher)
@@ -114,8 +111,6 @@ class NFLBot(discord.Client):
         self.tree.on_error = report_error
         self.register_commands()
         register_paper_commands(self, self.paper_posts)
-        register_crypto_commands(self)
-        register_updown_commands(self)
         register_gold_commands(self)
         register_player_commands(self)
         register_chief_commands(self)
@@ -132,14 +127,14 @@ class NFLBot(discord.Client):
         else:
             await self.tree.sync()
         self.post_alerts.start()
-        self.post_crypto.start()
+        self.post_desks.start()
         self.post_oil_live.start()
         self.post_oil_paper_test.start()
         self.post_player_picks.start()
 
     async def close(self):
         self.post_alerts.cancel()
-        self.post_crypto.cancel()
+        self.post_desks.cancel()
         self.post_oil_live.cancel()
         self.post_oil_paper_test.cancel()
         self.post_player_picks.cancel()
@@ -157,10 +152,10 @@ class NFLBot(discord.Client):
             logger.warning("Alert poll failed (%s)", type(exc).__name__)
         if getattr(self.api, "token", None):
             try:
-                await self.paper_publisher.tick()
+                await self.paper_publisher.tick(channels=["parlay"])
             except Exception as exc:
-                self.paper_publisher.last_error = f"Paper outbox unavailable ({type(exc).__name__})"
-                logger.warning("Paper publication poll failed (%s)", type(exc).__name__)
+                self.paper_publisher.last_error = f"Parlay outbox unavailable ({type(exc).__name__})"
+                logger.warning("Parlay publication poll failed (%s)", type(exc).__name__)
         self.store.path.with_suffix(".heartbeat").write_text(str(time.time()))
 
     @post_alerts.before_loop
@@ -168,10 +163,8 @@ class NFLBot(discord.Client):
         await self.wait_until_ready()
 
     @tasks.loop(seconds=30)
-    async def post_crypto(self):
+    async def post_desks(self):
         if self.is_ready():
-            await self.crypto_publisher.tick()
-            await self.updown_publisher.tick()
             await self.gold_publisher.tick()
             await self.oil_publisher.tick()
             await self.gas_publisher.tick()
@@ -272,10 +265,6 @@ class NFLBot(discord.Client):
             await interaction.response.send_message(
                 "🥩 **Beef Kirkey’s menu**\n"
                 "🏈 **NFL** · Pick a game with /weeklymatchup or see this week’s parlay board with /parlay.\n"
-                "📋 **NFL paper desk** · /picks for plays, /account for the balance, /performance for results.\n"
-                "₿ **BTC paper desk** · /crypto-trades for the play-by-play, /crypto-stats for the win rate "
-                "and patterns, /crypto-account for the balance.\n"
-                "🎲 **Polymarket Up/Down desk** · /updown-trades, /updown-stats, /updown-account.\n"
                 "🥇 **Gold desk** · /gold-picks, /gold-results, /gold-stats, /gold-account "
                 "(channel: /paper-channels set gold).\n"
                 "**Player yardage** · /player-stats for a rushing or passing forecast. "
@@ -288,7 +277,7 @@ class NFLBot(discord.Client):
                 "(channel: /paper-channels set gas).\n"
                 "🎖️ **Chief Beef Kirkey** · /chiefkirkey status, trades, bot, fullroster, alerts track every "
                 "paper bot (feed channel: /paper-channels set chief).\n"
-                "📣 **Server managers** · /paper-channels setup picks the BTC and parlay channels. "
+                "📣 **Server managers** · /paper-channels setup chooses the parlay channel. "
                 "Choose the player yardage channel with /paper-channels set players. "
                 "/paper-channels show lists them. /alerts setup turns on pregame predictions.",
                 ephemeral=True)

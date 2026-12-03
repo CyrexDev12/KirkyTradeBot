@@ -19,9 +19,7 @@ from .mc_validation import metrics as mc_metrics
 from .mc_value import market_values
 from .forecast_feed import game_forecast, upcoming
 from .model import get_metrics, get_predictions, needs_refresh as winner_needs_refresh, train
-from .trading.api import router as paper_router
-from .crypto.api import router as crypto_router
-from .updown.api import router as updown_router
+from .trading.api import parlay_router
 from .gold.api import router as gold_router
 from .tracker.api import router as tracker_router
 from .wti.api import router as wti_router
@@ -42,9 +40,7 @@ from .totals import (
 app = FastAPI(title="NFL Fair Value", version="1.0.0")
 STATIC = Path(__file__).resolve().parents[1] / "frontend"
 app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
-app.include_router(paper_router)
-app.include_router(crypto_router)
-app.include_router(updown_router)
+app.include_router(parlay_router)
 app.include_router(gold_router)
 app.include_router(player_router)
 app.include_router(team_graph_router)

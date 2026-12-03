@@ -1,12 +1,4 @@
-"""Discord surface for the NFL paper-trading account.
-
-Everything shown comes from the backend's stored plans, journal and account
-calculations (``/api/paper/*``); the bot formats it deterministically and never
-creates numbers of its own. Weekly plans, trade cards, lifecycle alerts and
-account reports arrive through the backend's durable outbox and are posted with
-stored message IDs, so a crash during a send is reconciled against channel
-history before anything is sent again.
-"""
+"""Discord channel settings and durable delivery for parlay and model publications."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -20,17 +12,13 @@ import sqlite3
 import discord
 from discord import app_commands
 
-from .messages import timestamp
-
 logger = logging.getLogger(__name__)
-KINDS = ("picks", "updates", "reports", "parlay", "crypto", "gold", "players", "chief", "oil", "gas")
 MARKER = "pub "
-ROUTE_NAMES = {"crypto": "₿ BTC + crypto Up/Down paper trades", "gold": "🥇 Gold Up/Down paper picks",
-               "parlay": "🏈 Weekly NFL parlays", "players": "NFL player yardage picks",
+ROUTE_NAMES = {"parlay": "🏈 Weekly NFL parlays", "gold": "🥇 Gold Up/Down paper picks",
+               "players": "NFL player yardage picks",
                "chief": "🎖️ Chief Beef Kirkey (all-bot status + trade tracker)",
                "oil": "🛢️ WTI crude Up/Down paper picks + oil news",
-               "gas": "🔥 Natural gas Up/Down paper picks + gas news",
-               "picks": "NFL paper picks", "updates": "NFL trade updates", "reports": "NFL account reports"}
+               "gas": "🔥 Natural gas Up/Down paper picks + gas news"}
 
 
 def utcnow():
@@ -216,12 +204,15 @@ class PaperPublisher:
         self.api, self.posts, self.transport, self.clock = api, posts, transport, clock
         self.last_error = None
 
-    async def tick(self):
-        channels = self.posts.configured_nfl_routes()
+    async def tick(self, *, channels=None):
+        configured = self.posts.configured_nfl_routes()
+        channels = configured if channels is None else [channel for channel in channels if channel in configured]
         if not channels:
             return
         items = (await self.api.paper_outbox(channels=channels)).get("publications", [])
         for item in items:
+            if item["channel"] not in channels:
+                continue
             routes = self.posts.routes(item["channel"])
             if not routes:
                 continue  # leave pending until a channel is configured
@@ -333,145 +324,29 @@ def channel_issue(interaction, channel):
 def register_paper_commands(bot, posts: PaperPosts):
     tree, api = bot.tree, bot.api
 
-    async def reply(interaction, text=None, embed=None):
-        await interaction.followup.send(text, embed=embed, ephemeral=True)
-
     @tree.command(name="parlay", description="See Kirkey’s weekly NFL parlays, leg odds, hit chances and payout multipliers")
     @app_commands.guild_only()
     async def parlay(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         data = await api.paper("/parlay")
         if data.get("card"):
-            await reply(interaction, embed=publication_embed(data["card"]))
+            await interaction.followup.send(embed=publication_embed(data["card"]), ephemeral=True)
         else:
-            await reply(interaction, data.get("message") or "This week’s parlays are still cooking. 🥩")
+            await interaction.followup.send(data.get("message") or "This week’s parlays are still cooking. 🥩",
+                                            ephemeral=True)
 
-    @tree.command(name="picks", description="This week's paper-trading plans and their status")
-    @app_commands.guild_only()
-    async def picks(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await api.paper("/picks")
-        if not data.get("plan_key"):
-            await reply(interaction, data.get("message") or "No weekly plan yet.")
-            return
-        s = data["summary"]
-        lines = [s["headline"], f"Paper account **{_money(s['equity'])}**"]
-        for t in data["trades"]:
-            total = f" {t['total_line']}" if t.get("total_line") is not None else ""
-            game = t["game_id"].split("_")
-            matchup = f"{game[2]} at {game[3]}" if len(game) == 4 else t["game_id"]
-            lines.append(f"• {matchup} · **{t['selected_outcome']}{total}** · {t['status'].replace('_', ' ').lower()} · "
-                         f"entry {float(t['entry_limit']) * 100:.0f}¢ → target {float(t['target_limit']) * 100:.0f}¢ "
-                         f"/ stop {float(t['stop_trigger']) * 100:.0f}¢ · `{t['trade_id']}`")
-        await reply(interaction, embed=discord.Embed(title=f"🏈 Kirkey’s paper picks · Week {data['week']}, {data['season']}",
-                                                     description="\n".join(lines)[:4000], colour=0x5EA5E0))
-
-    @tree.command(name="trade", description="See a paper pick’s prices, grade and recent activity")
-    @app_commands.guild_only()
-    async def trade(interaction: discord.Interaction, trade_id: str):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await api.paper(f"/trades/{trade_id}")
-        history = "\n".join(f"<t:{int(datetime.fromisoformat(e['ts']).timestamp())}:t> · "
-                            f"{e['type'].replace('_', ' ').lower()}" for e in data["history"][-5:])
-        card = dict(data["card"])
-        if history:
-            card["fields"] = list(card["fields"]) + [("Recent activity", history)]
-        await reply(interaction, embed=publication_embed(card))
-
-    @tree.command(name="account", description="Paper account cash, reservations, equity and open positions")
-    @app_commands.guild_only()
-    async def account(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await reply(interaction, account_text(await api.paper("/account")))
-
-    @tree.command(name="performance", description="Paper returns, drawdown, fees, fill and exit statistics")
-    @app_commands.guild_only()
-    async def performance(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await api.paper("/performance")
-        p, a = data["performance"], data["account"]
-        change = float(a["equity"]) - float(a["starting_equity"])
-        record = (f"{p['wins']}/{p['closed_trades']} closed trades won ({p['wins']/p['closed_trades']:.0%})"
-                  if p["closed_trades"] else "Waiting for the first closed trade.")
-        text = (f"📋 **NFL paper scorecard · {_money(a['equity'])}**\n"
-                f"{record}\nChange since start **{_money(change)}** · fees {_money(p['fees'])}\n"
-                f"Largest drop from a previous high {float(p['max_drawdown']):.1%}")
-        await reply(interaction, text)
-
-    @tree.command(name="why-no-trades", description="See what kept NFL picks off the board")
-    @app_commands.guild_only()
-    async def why_no_trades(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await api.paper("/why-no-trades")
-        r = data["readiness"]
-        lines = ["🏈 **NFL pick check**", (data.get("summary") or {}).get("headline") or
-                 "Waiting for the first weekly scan."]
-        failures = (data.get("gate_failures") or {}).values()
-        for info in list(failures)[:3]:
-            lines.append(f"• {info['count']} skipped · {info['meaning']}")
-        if not r["uncertainty_profiles"]:
-            lines.append("The model’s error estimates are still being prepared.")
-        await reply(interaction, "\n".join(lines)[:1900])
-
-    @tree.command(name="health", description="Paper worker, feed freshness and pending posts")
-    @app_commands.guild_only()
-    async def health(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await api.paper("/health")
-        worker = data.get("worker") or {}
-        ages = data.get("feed_age_seconds") or {}
-        newest = min(ages.values()) if ages else None
-        planning = worker.get("planning") or {}
-        lines = ["🏈 **NFL paper desk**" + (" · entries paused" if data["paused"] else ""),
-                 f"Last check {timestamp(worker['last_heartbeat'], 'R')}" if worker.get("last_heartbeat")
-                 else "Waiting for the first worker check."]
-        if planning:
-            lines.append(f"Scanning games · {planning.get('games_completed', 0)}/{planning.get('games_total', 0)} "
-                         f"checked · {planning.get('books_received', 0)}/{planning.get('books_requested', 0)} prices received")
-        if newest is not None:
-            lines.append(f"Freshest market quote {newest:.0f}s ago · {len(ages)} markets tracked")
-        if data["last_planning_run"]:
-            lines.append(f"Last plan {timestamp(data['last_planning_run'], 'R')}")
-        lines.append(f"{data['pending_publications']} posts waiting to go out.")
-        for label, key in (("Latest issue", "last_error"), ("Market data issue", "venue_error")):
-            if worker.get(key):
-                lines.append(f"{label} · {str(worker[key])[:300]}")
-        await reply(interaction, "\n".join(lines))
-
-    @tree.command(name="paper-pause", description="Stop new paper entries (exits keep running)")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def paper_pause(interaction: discord.Interaction, reason: str = "operator pause"):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await api.paper_operator("/pause", {"actor": str(interaction.user.id), "reason": reason})
-        await reply(interaction, "New paper entries paused. Exit monitoring and settlement continue.")
-
-    @tree.command(name="paper-resume", description="Resume new paper entries")
-    @app_commands.guild_only()
-    @app_commands.default_permissions(manage_guild=True)
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def paper_resume(interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await api.paper_operator("/resume", {"actor": str(interaction.user.id)})
-        await reply(interaction, "New paper entries resumed.")
-
-    group = app_commands.Group(name="paper-channels", description="Choose where paper picks and updates are posted",
+    group = app_commands.Group(name="paper-channels", description="Choose where parlays and model updates are posted",
                                guild_only=True, default_permissions=discord.Permissions(manage_guild=True))
 
-    @group.command(name="setup", description="Pick the channels for BTC trades and the weekly NFL parlay board")
+    @group.command(name="setup", description="Choose a channel for the weekly NFL parlay board")
     @app_commands.checks.has_permissions(manage_guild=True)
-    async def setup_channels(interaction: discord.Interaction, crypto: discord.TextChannel, parlay: discord.TextChannel):
-        for channel in (crypto, parlay):
-            issue = channel_issue(interaction, channel)
-            if issue:
-                await interaction.response.send_message(issue, ephemeral=True)
-                return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        account = await api.crypto("/account")
-        posts.configure_crypto(interaction.guild_id, crypto.id, account["latest_id"], parlay_channel_id=parlay.id)
-        await reply(interaction, f"🥩 Grill’s ready!\n₿ BTC entries, exits and skips → {crypto.mention}"
-                                 f"\n🏈 Weekly parlay board → {parlay.mention}")
+    async def setup_channels(interaction: discord.Interaction, parlay: discord.TextChannel):
+        issue = channel_issue(interaction, parlay)
+        if issue:
+            await interaction.response.send_message(issue, ephemeral=True)
+            return
+        posts.set_channel(interaction.guild_id, "parlay", parlay.id)
+        await interaction.response.send_message(f"🏈 Weekly parlay boards will post in {parlay.mention}.", ephemeral=True)
 
     @group.command(name="show", description="See which channels receive Beef Kirkey's updates")
     @app_commands.checks.has_permissions(manage_guild=True)
@@ -481,19 +356,16 @@ def register_paper_commands(bot, posts: PaperPosts):
                  for kind, name in ROUTE_NAMES.items()]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-    @group.command(name="set", description="Choose a Discord channel for a paper publication")
+    @group.command(name="set", description="Choose a Discord channel for parlays or model updates")
     @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.choices(kind=[app_commands.Choice(name=k, value=k) for k in KINDS])
+    @app_commands.choices(kind=[app_commands.Choice(name=k, value=k) for k in ROUTE_NAMES])
     async def set_channel(interaction: discord.Interaction, kind: app_commands.Choice[str], channel: discord.TextChannel):
+        if kind.value not in ROUTE_NAMES:
+            await interaction.response.send_message("Choose one of the listed publication types.", ephemeral=True)
+            return
         issue = channel_issue(interaction, channel)
         if issue:
             await interaction.response.send_message(issue, ephemeral=True)
-            return
-        if kind.value == "crypto":
-            await interaction.response.defer(ephemeral=True, thinking=True)
-            account = await api.crypto("/account")
-            posts.configure_crypto(interaction.guild_id, channel.id, account["latest_id"])
-            await reply(interaction, f"₿ BTC paper entries, exits and skips will post in {channel.mention}.")
             return
         posts.set_channel(interaction.guild_id, kind.value, channel.id)
         if kind.value == "gold":
@@ -524,7 +396,5 @@ def register_paper_commands(bot, posts: PaperPosts):
         if kind.value == "players":
             await interaction.response.send_message(f"Weekly player yardage picks will post in {channel.mention}. "
                                                     "Use /player-stats to check a forecast.", ephemeral=True)
-            return
-        await interaction.response.send_message(f"Paper {kind.value} will post in {channel.mention}.", ephemeral=True)
 
     tree.add_command(group)

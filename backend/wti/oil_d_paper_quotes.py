@@ -1,4 +1,4 @@
-"""One deadline-bound public order-book refresh for a pending Oil D paper signal."""
+"""One deadline-bound public order-book refresh for Oil D paper."""
 
 from __future__ import annotations
 
@@ -13,6 +13,19 @@ from ..trading.venue import PublicRequestDeadline, public_request_scope
 from ..updown.feed import Feed, FeedError
 from ..updown.strategy import Book
 from .live_books import _freshness_reason
+
+
+def rest_book_consistency(book, slug, snapshot, watermark):
+    """Reject a REST view that conflicts with newer WebSocket evidence."""
+    if not book.yes_bids or not book.yes_offers:
+        return "scalp_two_sided_book_required"
+    stream, halted = snapshot(slug)
+    if halted:
+        return "market_not_open"
+    latest = watermark(slug) if watermark else (stream.exchange_at if stream else None)
+    if latest is not None and latest > book.exchange_at:
+        return "rest_older_than_stream"
+    return "usable"
 
 
 class PaperRestBook:
@@ -40,15 +53,9 @@ class PaperRestBook:
         reason = _freshness_reason(book, now, self.ready_at)
         if reason != "usable":
             return reason
-        if not book.yes_bids or not book.yes_offers:
-            return "scalp_two_sided_book_required"
-        stream, halted = self.snapshot(self.slug)
-        if self.halted or halted:
+        if self.halted:
             return "market_not_open"
-        latest = self.watermark(self.slug) if self.watermark else (stream.exchange_at if stream else None)
-        if latest is not None and latest > book.exchange_at:
-            return "rest_older_than_stream"
-        return "usable"
+        return rest_book_consistency(book, self.slug, self.snapshot, self.watermark)
 
     def cached(self) -> Book | None:
         """Retain a successful refresh only while it is still usable for this signal."""

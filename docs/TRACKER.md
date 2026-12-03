@@ -1,13 +1,12 @@
 # Tracker API: one read-only view of every paper bot
 
-`backend/tracker` gathers every Beef Kirkey paper bot into one view. It reads each bot's journal and heartbeat and never writes to them. It feeds **🎖️ Chief Beef Kirkey**, whose commands are part of the Beef Kirkey Discord bot (`bot/tracker.py`).
+`backend/tracker` gathers the active commodity paper desks into one view. It reads each bot's journal and heartbeat. It feeds **🎖️ Chief Beef Kirkey**, whose commands are part of the Beef Kirkey Discord bot (`bot/tracker.py`).
 
 | Bot | Source |
 |---|---|
-| 🏈 NFL Polymarket (`nfl`) | `data/trading` paper engine and worker heartbeat |
-| ₿ BTC spot (`btc`) | `data/crypto` journal and `health.json` |
-| 🎲 Crypto Up/Down (`updown`) | `data/updown` journal and `health.json` |
 | 🥇 Gold Up/Down (`gold`) | `data/gold` journal and `health.json` |
+| 🛢️ WTI crude oil (`oil-A` through `oil-E`) | `data/wti` model journals and `health.json` |
+| 🔥 Natural gas (`gas-A` through `gas-E`) | `data/natgas` model journals and `health.json` |
 
 Each bot gets a light:
 

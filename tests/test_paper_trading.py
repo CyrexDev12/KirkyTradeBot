@@ -847,15 +847,17 @@ def test_paper_only_cannot_reach_order_submission():
 
 
 def test_paper_api_endpoints(tmp_path, monkeypatch):
+    from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from backend import app
     from backend.trading import api
     store = Store(tmp_path / "api.sqlite3")
     e = store.load_engine(CFG)
     e.open_account("acct", T0)
     store.commit(e, T0)
     monkeypatch.setattr(api, "_store", store)
-    client = TestClient(app.app)
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
     assert client.get("/api/paper/account").json()["equity"] == "100.00"
     assert client.get("/api/paper/picks").json()["plan"] is None
     assert client.post("/api/paper/pause", json={"actor": "x"}).status_code == 403

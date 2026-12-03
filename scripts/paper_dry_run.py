@@ -138,14 +138,16 @@ async def main():
     print("\nsummary:", json.dumps(plan["summary"], indent=1))
 
     print("\n== Discord delivery through the real bot publisher and /api/paper (no token) ==")
-    from backend import app as backend_app
+    from fastapi import FastAPI
     from backend.trading import api as paper_api
     from bot.api import PredictionAPI
     from bot.paper import PaperPosts, PaperPublisher, account_text
     paper_api._store = store
+    dry_run_app = FastAPI()
+    dry_run_app.include_router(paper_api.router)
     client = PredictionAPI("http://dry-run", token=os.environ["NFL_PAPER_OPERATOR_TOKEN"])
     await client.client.aclose()
-    client.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=backend_app.app), base_url="http://dry-run")
+    client.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=dry_run_app), base_url="http://dry-run")
     posts = PaperPosts(os.path.join(os.path.dirname(DB_PATH), "bot_state.sqlite3"))
     for kind, channel in (("picks", 1), ("updates", 2), ("reports", 3)):
         posts.set_channel(99, kind, channel)

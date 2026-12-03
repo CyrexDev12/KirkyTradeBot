@@ -8,6 +8,7 @@ import pytest
 
 from bot.api import PredictionAPI
 from bot.discord_bot import NFLBot
+from bot.oil_live import OilLivePermissionRequired
 from bot.oil_paper_test import CURSORS, ROUTE, OilPaperTestPublisher, event_card
 from bot.paper import PaperPosts, PaperPublisher, receipt
 from bot.storage import Store
@@ -143,3 +144,45 @@ def test_paper_test_gate_and_exit_cards_keep_execution_semantics():
     close = event_card({"kind": "trade_closed", "net_pnl": "-0.16", "realized_pnl": "0.50", "balance": "100.50"})
     assert dict(close["fields"]) == {"Trade net P&L": "-$0.16", "Realized paper balance": "$100.50",
                                      "Account realized P&L": "$0.50"}
+
+
+def test_activity_card_identifies_its_interval_and_keeps_the_latest_fill_visible():
+    card = event_card({"kind": "activity_update", "at": "2026-11-30T07:12:00+00:00",
+                       "period_since": "2026-11-30T06:57:00+00:00",
+                       "message": "0 paper orders sent since the previous activity check.",
+                       "baseline_totals": {"orders_sent": 2, "filled_entries": 1, "closed_trades": 1},
+                       "latest_trade": {"slug": "wti-filled", "side": "UP", "filled_quantity": "1",
+                                        "average_price": ".83", "state": "closed", "net_pnl": ".16"}})
+    fields = dict(card["fields"])
+    assert "0 paper orders sent" in card["description"]
+    assert fields["Activity counted since"].startswith("<t:")
+    assert fields["Since paper baseline"] == "Orders sent 2 · Entries filled 1 · Trades closed 1"
+    assert fields["Latest filled trade"] == "wti-filled\nUP · 1 filled · avg 83¢ · Closed · net $0.16"
+
+
+@pytest.mark.parametrize(("name", "client", "mode"), [
+    ("oillivepapertradehistory", "oil_paper_test", "PAPER ONLY"),
+    ("oillivepapertradehistroy", "oil_paper_test", "PAPER ONLY"),
+    ("oillivetradehistory", "oil_live", "LIVE MONEY"),
+])
+def test_oil_history_commands_are_private_and_use_their_own_ledger(tmp_path, name, client, mode):
+    async def run():
+        trades = [{"slug": "wti-filled", "side": "DOWN", "filled_quantity": "1", "average_price": None,
+                   "state": "open", "net_pnl": None, "entry_at": "2026-11-30T07:00:00+00:00"}]
+        load = AsyncMock(return_value={"available": True, "trades": trades})
+        bot = NFLBot(SimpleNamespace(**{client: load}), Store(tmp_path / "bot.db"), 12, 123)
+        check = SimpleNamespace(guild_id=12, permissions=discord.Permissions(administrator=False))
+        command = bot.tree.get_command(name)
+        assert command.guild_only and command.default_permissions.administrator
+        with pytest.raises(OilLivePermissionRequired):
+            command.checks[0](check)
+        interaction = SimpleNamespace(response=AsyncMock(), followup=AsyncMock())
+        await command.callback(interaction)
+        load.assert_awaited_once_with("/history", limit=10)
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+        sent = interaction.followup.send.await_args.kwargs
+        assert sent["ephemeral"] and mode in sent["embed"].footer.text
+        assert sent["embed"].fields[0].name == "wti-filled"
+        assert "DOWN · 1 filled · average price pending · Open" in sent["embed"].fields[0].value
+
+    asyncio.run(run())

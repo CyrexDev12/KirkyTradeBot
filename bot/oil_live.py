@@ -21,6 +21,38 @@ def price_text(value):
     return f"{float(value) * 100:.4f}".rstrip("0").rstrip(".") + "¢"
 
 
+def trade_history_details(trade):
+    state = {"active": "Open", "open": "Open", "settling": "Settling", "closed": "Closed"}.get(
+        trade["state"], trade["state"].replace("_", " ").capitalize())
+    details = [f"{trade['side']} · {trade['filled_quantity']} filled"]
+    if trade.get("average_price") is not None:
+        details.append(f"avg {price_text(trade['average_price'])}")
+    else:
+        details.append("average price pending")
+    details.append(state)
+    if trade.get("net_pnl") is not None:
+        label = "net (estimated fees)" if trade.get("fees_exact") is False else "net"
+        details.append(f"{label} {_money(trade['net_pnl'])}")
+    if trade.get("entry_at"):
+        details.append(timestamp(trade["entry_at"], "f"))
+    return " · ".join(details)
+
+
+async def send_trade_history(interaction, load, *, title, footer):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    data = await load("/history", limit=10)
+    trades = data["trades"][:10]
+    if not data["available"]:
+        description = "Trade history is unavailable."
+    elif not trades:
+        description = "No filled entries in this ledger yet."
+    else:
+        description = f"{len(trades)} most recent filled entries"
+    card = {"title": title, "description": description, "footer": footer,
+            "fields": [(trade["slug"], trade_history_details(trade)) for trade in trades]}
+    await interaction.followup.send(embed=publication_embed(card), ephemeral=True)
+
+
 def status_card(data, channel_id):
     state = data.get("state")
     message = data.get("message") or ""
@@ -156,6 +188,13 @@ def register_oil_live_commands(bot):
         if not bot.guild_id or interaction.guild_id != bot.guild_id or not interaction.permissions.administrator:
             raise OilLivePermissionRequired("Oil D live commands require Administrator in the configured server.")
         return True
+
+    @bot.tree.command(name="oillivetradehistory", description="See the last 10 filled real Oil D entries")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.check(live_admin)
+    async def history(interaction: discord.Interaction):
+        await send_trade_history(interaction, bot.api.oil_live, title="Oil D live · Trade history", footer=FOOTER)
 
     @group.command(name="channel", description="Set the channel for Oil D live orders and alerts")
     @app_commands.check(live_admin)

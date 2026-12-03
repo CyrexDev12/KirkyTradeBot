@@ -108,3 +108,9 @@ def oil_d_paper_events(after: int = Query(0, ge=0), limit: int = Query(25, ge=1,
 def oil_d_paper_chart(time: ChartTime = "24h", x_paper_operator_token: str | None = Header(None)):
     operator(x_paper_operator_token)
     return chart(_path(), time, datetime.now(timezone.utc).timestamp())
+
+
+@router.get("/history")
+def oil_d_paper_history(limit: int = Query(10, ge=1, le=10), x_paper_operator_token: str | None = Header(None)):
+    operator(x_paper_operator_token)
+    return {"mode": "PAPER_ONLY", **oil_d_paper_store.history(_path(), time.time(), limit=limit)}

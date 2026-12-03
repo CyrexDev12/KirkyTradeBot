@@ -12,8 +12,13 @@ stage="$vm_root/nfl-releases/$release_id"
 managed=(backend bot frontend deploy scripts tests docs Dockerfile requirements.txt pytest.ini compose.yaml .dockerignore .env.example README.md release.json)
 stopped=false
 source_changed=false
+rollback_services=()
 compose=(sudo docker compose --project-name "$project" --project-directory "$app_dir" -f "$app_dir/compose.yaml")
 new_compose=(sudo docker compose --project-name "$project" --project-directory "$stage" -f "$stage/compose.yaml")
+
+is_retired() {
+    [[ "$1" == paper-worker || "$1" == crypto-worker || "$1" == updown-worker ]]
+}
 
 finish() {
     result=$?
@@ -30,7 +35,7 @@ finish() {
             done
             tar -xzf "$backup/source.tar.gz" -C "$app_dir"
         fi
-        if "${compose[@]}" -f "$backup/rollback-images.yaml" up -d --no-build --force-recreate --remove-orphans --wait --wait-timeout 300; then
+        if "${compose[@]}" -f "$backup/rollback-images.yaml" up -d --no-build --force-recreate --remove-orphans --wait --wait-timeout 300 "${rollback_services[@]}"; then
             echo 'Previous services restored. Live data was retained; the update did not succeed.' >&2
         else
             echo "Automatic recovery needs attention. Backup and logs: $backup" >&2
@@ -98,11 +103,17 @@ printf 'services:\n' > "$backup/rollback-images.yaml"
 backend_image=''
 for service in "${old_services[@]}"; do
     container="$("${compose[@]}" ps -a -q "$service")"
+    if is_retired "$service"; then
+        [[ -n "$container" ]] || continue
+        running="$(sudo docker inspect --format '{{.State.Running}}' "$container")"
+        [[ "$running" == true ]] || continue
+    fi
     [[ -n "$container" ]] || { echo "Existing container missing: $service" >&2; exit 1; }
     image_id="$(sudo docker inspect --format '{{.Image}}' "$container")"
     rollback_tag="$project-$service:rollback-$release_id"
     sudo docker image tag "$image_id" "$rollback_tag"
     printf '  %s:\n    image: %s\n' "$service" "$rollback_tag" >> "$backup/rollback-images.yaml"
+    rollback_services+=("$service")
     if [[ "$service" == backend ]]; then
         backend_image="$image_id"
         volume="$(sudo docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$container")"
@@ -120,20 +131,22 @@ tar -czf "$backup/source.tar.gz" -C "$app_dir" "${present[@]}"
 echo 'Building the new images while the existing services remain online...'
 "${new_compose[@]}" build
 echo 'Checking imports and energy desk startup before stopping live services...'
-for service in backend bot paper-worker; do
+for service in backend bot parlay-worker; do
+    test_image="$project-backend:latest"
     if [[ "$service" == bot ]]; then
+        test_image="$project-bot:latest"
         imports='import bot.discord_bot; import bot.paper; import bot.player_stats; from matplotlib.backends.backend_agg import FigureCanvasAgg; from matplotlib.figure import Figure; FigureCanvasAgg(Figure()).draw()'
     elif [[ "$service" == backend ]]; then
         # Build the desks with their production defaults using only disposable storage.
         imports='import backend.app; import backend.crypto.worker; import backend.updown.worker; import backend.gold.worker; import backend.natgas.worker; import backend.wti.replay; import backend.wti.replay_capture; import backend.wti.live_worker; import backend.wti.oil_d_shadow_exits; import backend.wti.oil_d_paper; import backend.wti.paper_execution_replay; from backend.wti.worker import Desk; from backend.wti.commodity import NATGAS; Desk(None); Desk(None, commodity=NATGAS)'
     else
-        imports='import backend.app; import backend.trading.worker'
+        imports='import backend.trading.parlay_worker'
     fi
     # Isolated disposable containers: no live volumes, credentials, or network.
     sudo docker run --rm --network none --read-only \
         --tmpfs /data:uid=10001,gid=10001,mode=0700 \
         --tmpfs /state:uid=10001,gid=10001,mode=0700 --tmpfs /tmp \
-        --entrypoint python "$project-$service:latest" \
+        --entrypoint python "$test_image" \
         -c "import os; assert os.getuid() == 10001; $imports; print('Startup checks passed: $service')"
 done
 
@@ -159,6 +172,16 @@ fi
 echo 'Pausing services for a consistent backup of the databases and prediction files...'
 stopped=true
 "${compose[@]}" stop --timeout 60
+for service in paper-worker crypto-worker updown-worker; do
+    # Also catch a running container left behind by a previous Compose change.
+    containers="$(sudo docker ps -q --filter "label=com.docker.compose.project=$project" \
+        --filter "label=com.docker.compose.service=$service")"
+    if [[ -n "$containers" ]]; then
+        while IFS= read -r container; do
+            sudo docker stop --time 60 "$container"
+        done <<< "$containers"
+    fi
+done
 for volume in "${project}_predictions" "${project}_bot-state"; do
     sudo docker run --rm --network none --user 0 \
         --mount "type=volume,source=$volume,target=/source,readonly" \
@@ -174,9 +197,9 @@ for item in "${managed[@]}"; do
 done
 
 # Recreate to remount secret files and refresh command registration. Keep volumes.
-"${compose[@]}" up -d --no-build --force-recreate --wait --wait-timeout 900 backend bot crypto-worker updown-worker gold-worker wti-worker natgas-worker
+"${compose[@]}" up -d --no-build --force-recreate --wait --wait-timeout 900 backend bot parlay-worker gold-worker wti-worker natgas-worker
 
-# Prepare profiles before the first worker plan can freeze an uncalibrated slate.
+# Keep the existing versioned NFL model uncertainty artifacts up to date.
 if ! "${compose[@]}" exec -T backend python -c 'from backend.trading.inputs import uncertainty_profiles_current; raise SystemExit(not uncertainty_profiles_current())'; then
     echo 'Preparing paper-model uncertainty profiles. The API and Discord bot are online during this step.'
     "${compose[@]}" exec -T backend python -c 'import time; from backend.model import MODEL_VERSION, get_metrics
@@ -191,12 +214,11 @@ else: raise SystemExit("Model calibration is not ready; inspect backend logs and
     "${compose[@]}" exec -T backend python -m backend.trading.cli uncertainty --mc-seasons 2024,2025,2026
 fi
 "${compose[@]}" exec -T backend python -c 'from backend.trading.inputs import load_uncertainty, uncertainty_profiles_current; p=load_uncertainty(); assert uncertainty_profiles_current() and ("GB","moneyline") in p and ("MC","moneyline") in p, "Required current uncertainty profiles missing"'
-"${compose[@]}" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 900 paper-worker
 "${compose[@]}" exec -T bot python -c 'import asyncio; from decimal import Decimal; from bot.api import PredictionAPI
 async def check():
     api=PredictionAPI("http://backend:8000")
     try:
-        await api.paper_outbox()
+        await api.paper_outbox(channels=["parlay"])
         await api.oil_live("/status")
         live = await api.oil_live("/events", after=0, limit=1)
         assert isinstance(live["events"], list) and isinstance(live["latest_id"], int)
@@ -212,9 +234,6 @@ async def check():
         print("Operator authentication, Oil D event feeds, and both P&L charts verified.")
     finally: await api.close()
 asyncio.run(check())'
-curl -fsS http://127.0.0.1:8000/api/crypto/account > /dev/null
-curl -fsS http://127.0.0.1:8000/api/crypto/stats > /dev/null
-curl -fsS http://127.0.0.1:8000/api/updown/account > /dev/null
 curl -fsS http://127.0.0.1:8000/api/gold/account > /dev/null
 curl -fsS http://127.0.0.1:8000/api/wti/models > /dev/null
 curl -fsS http://127.0.0.1:8000/api/natgas/models > /dev/null

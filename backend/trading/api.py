@@ -22,6 +22,7 @@ from .store import Store
 from .worker import DB_PATH, HEALTH_PATH, trade_status
 
 router = APIRouter(prefix="/api/paper", tags=["paper trading"])
+parlay_router = APIRouter(prefix="/api/paper", tags=["NFL parlays"])
 _store: Store | None = None
 
 
@@ -54,6 +55,7 @@ def operator(token: str | None):
 
 
 @router.get("/parlay")
+@parlay_router.get("/parlay")
 def parlay():
     card = store().latest_parlay()
     return {"card": card, "message": None if card else "A weekly parlay is not available yet."}
@@ -183,6 +185,11 @@ def outbox(x_paper_operator_token: str | None = Header(None), channels: list[str
     return {"publications": store().pending_publications(channels=channels, include_current_parlay=include_current_parlay)}
 
 
+@parlay_router.get("/outbox/pending")
+def parlay_outbox(x_paper_operator_token: str | None = Header(None), include_current_parlay: bool = False):
+    return outbox(x_paper_operator_token, channels=["parlay"], include_current_parlay=include_current_parlay)
+
+
 class Ack(BaseModel):
     revision: int
     message_id: str | None = None
@@ -190,6 +197,7 @@ class Ack(BaseModel):
 
 
 @router.post("/outbox/{publication_id}/ack")
+@parlay_router.post("/outbox/{publication_id}/ack")
 def ack(publication_id: str, body: Ack, x_paper_operator_token: str | None = Header(None)):
     operator(x_paper_operator_token)
     store().ack_publication(publication_id, body.revision, body.message_id, body.error, now())

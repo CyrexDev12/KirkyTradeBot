@@ -1,5 +1,7 @@
 # NFL paper trading (PAPER_ONLY)
 
+The NFL paper desk is retired from the Azure deployment and from Discord. This page documents the historical implementation and local replay tools. The shared database is retained, and the separate parlay worker still builds the weekly NFL board.
+
 A persistent $100 **paper** account that plans NFL contract-price trades from the two existing sports models, simulates execution against recorded Polymarket US order books, and reports results in Discord. It reads public market data only. It never places, cancels, or changes a real exchange order (`backend/trading/venue.py` refuses any non-GET or non-allow-listed route, and a test scans the backend for order-route code).
 
 Every numeric strategy setting is an initial experiment setting. None of them is an optimized parameter or evidence of profitability. A positive paper return is not an acceptance criterion.
@@ -21,31 +23,6 @@ Every numeric strategy setting is an initial experiment setting. None of them is
 | Worker | `trading/worker.py` | Persistent loop: record books, run the engine, run weekly jobs |
 | API | `trading/api.py` | `/api/paper/*`, mounted in `backend.app` |
 | Discord | `bot/paper.py` | Commands, channel routing, outbox delivery with reconciliation and in-place edits |
-
-## Setup
-
-For the existing live Azure installation, use [the VM update guide](../deploy/UPDATE_AZURE.md). Its updater generates the operator secret if needed, preserves existing data, and builds missing uncertainty profiles before starting the paper worker.
-
-1. Create the shared operator secret used by the backend and the bot:
-   ```bash
-   mkdir -p .secrets && openssl rand -hex 32 > .secrets/paper_operator_token.txt
-   ```
-   The Azure deploy scripts create it on the VM if it is missing.
-2. Start everything: `docker compose up --build -d`. This adds a `paper-worker` service that shares the `predictions` volume. The paper database is `/data/trading/paper_trading.sqlite3`. The account opens once at $100 and is never reset or replenished.
-3. Build the documented model-uncertainty profiles. Without them, every candidate is rejected with `UNSUPPORTED_UNCERTAINTY`:
-   ```bash
-   python -m backend.trading.cli uncertainty --mc-seasons 2024,2025,2026
-   ```
-   GB moneyline uses the existing walk-forward calibration bins. MC uses `mc_validation` reconstructions for the seasons you list. The current metrics have no GB total-line calibration, so GB totals stay unsupported.
-4. In Discord (Manage Server), route posts: `/paper-channels set kind:picks|updates|reports channel:#…`.
-
-Local, without Docker:
-```bash
-export NFL_PAPER_DB=data/trading/paper_trading.sqlite3 NFL_PAPER_OPERATOR_TOKEN=$(cat .secrets/paper_operator_token.txt)
-python -m uvicorn backend.app:app --port 8000      # API incl. /api/paper
-python -m backend.trading.worker                    # recorder + engine + weekly jobs
-python -m bot.discord_bot                           # bot (also needs NFL_PAPER_OPERATOR_TOKEN)
-```
 
 ## Dry run without a Discord token
 

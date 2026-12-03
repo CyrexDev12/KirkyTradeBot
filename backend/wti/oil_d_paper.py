@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -19,10 +20,10 @@ from ..updown.strategy import wti_products
 from .commodity import WTI
 from .live_books import BookUnavailable, EXCHANGE_MAX_AGE, EXIT_BUFFER, LiveBooks, TAPE_POLL_INTERVAL, usable
 from .live_store import live_path
-from .oil_d_paper_quotes import PaperRestBook
+from .oil_d_paper_quotes import PaperRestBook, rest_book_consistency
 from .oil_d_quote_coverage import QuoteCoverage
 from .oil_d_scalp import (
-    DEFAULT_POLICY, POLICIES, SCALP_DEPTH_SHARE, SCALP_MIN_PRICE, SCALP_V1, ScalpExits, scalp_entry,
+    DEFAULT_POLICY, POLICIES, SCALP_DEPTH_SHARE, SCALP_MIN_PRICE, SCALP_V1, SCALP_V2, ScalpExits, scalp_entry,
 )
 from .oil_d_scalp_data import MAX_REFERENCE_AGE, ScalpData, scalp_data_path
 from .oil_d_paper_store import PAPER_ENTRY_CAP, PAPER_LOSS_CAP, STARTING_BUDGET, ZERO, PaperAccount, paper_path, report
@@ -43,6 +44,17 @@ HEARTBEAT_SECONDS = 5.0
 REACTIVE_SCAN_SECONDS = .2
 REST_BACKUP_SECONDS = .5
 SCALP_SAMPLE_CONFIG = SCALP_V1.config()
+
+
+def paper_scalp_policy(strategy):
+    """Select the paper-only v2 WTI experiment without rotating the ledger."""
+    policy = POLICIES.get(strategy)
+    if policy is not SCALP_V2:
+        return policy
+    max_age = float(os.getenv("WTI_PAPER_REFERENCE_MAX_AGE", str(SCALP_V2.max_reference_age)))
+    if max_age not in (SCALP_V2.max_reference_age, 4.0):
+        raise ValueError("WTI_PAPER_REFERENCE_MAX_AGE must be 3 or 4 seconds")
+    return replace(SCALP_V2, max_reference_age=max_age)
 
 
 def _amount(value):
@@ -183,6 +195,26 @@ class OilDPaper:
             self.next_sample = now + SCAN_SECONDS
         (window, inputs), reference, lookup_timing = await self.read_scalp_inputs(now)
         evaluation = self.signal_source.evaluate(window, inputs)
+        if not blocked and window is not None and await asyncio.to_thread(self.store.used, window.start):
+            blocked = "window_already_attempted"
+
+        screening_recorded = None
+        if (sample_due and not blocked and self.policy.version == SCALP_V2.version
+                and window is not None and evaluation.reason == "fresh_stream_unavailable"):
+            reference_at = _reference_at(inputs, reference)
+            if reference_at is None or not 0 <= self.clock() - reference_at <= self.policy.max_reference_age:
+                screening_recorded = "reference_stale"
+            else:
+                observations = []
+                fallback = await asyncio.to_thread(self.exit_books.recorded_entry_snapshot, window.slug, window.start,
+                                                   observations.append)
+                screening_recorded = observations[-1]["reason"] if observations else "recorded_missing"
+                if fallback is not None:
+                    screening_recorded = ("request_timestamp_missing" if fallback.requested_at is None else
+                                          rest_book_consistency(fallback, window.slug, self.snapshot,
+                                                                self.quote_watermark))
+                evaluation = self.signal_source.evaluate(window, inputs,
+                                                         fallback_book=fallback if screening_recorded == "usable" else None)
         book = evaluation.book
         if book is None and window is not None:
             book, _ = self.snapshot(window.slug)
@@ -192,13 +224,12 @@ class OilDPaper:
                                    reference_move=reference.change_15s if reference else None,
                                    policy=self.policy, reference_at=_reference_at(inputs, reference))
             intent, reason = decision.intent, decision.reason
-        if not blocked and window is not None and await asyncio.to_thread(self.store.used, window.start):
-            blocked = "window_already_attempted"
         if sample_due or (intent is not None and not blocked):
             try:
                 await asyncio.to_thread(self.scalp_data.record_decision, evaluation.at, window, book, evaluation,
                                         reference, reason, state=blocked or "flat", inputs=inputs,
-                                        config=self.policy.config(), lookup_timing=lookup_timing)
+                                        config=self.policy.config(), lookup_timing=lookup_timing,
+                                        book_source=evaluation.book_source, screening_recorded=screening_recorded)
                 self.telemetry_error = False
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 if not self.telemetry_error:
@@ -312,6 +343,7 @@ class OilDPaper:
             await self.finish_entry("news_or_shock_hold")
             return
         source = "stream"
+        reference_at = None
         if self.scalp_data is not None:
             if reference is not None and not 0 <= now - reference.index_at <= MAX_REFERENCE_AGE:
                 reference = None
@@ -328,9 +360,10 @@ class OilDPaper:
                     return
             else:
                 book, halted = self.snapshot(window.slug)
+            reference_at = _reference_at(inputs, reference)
             allowed = scalp_entry(window, intent, book, now=now,
                                   reference_move=reference.change_15s if reference else None,
-                                  policy=self.policy, reference_at=_reference_at(inputs, reference))
+                                  policy=self.policy, reference_at=reference_at)
             if halted or allowed.intent is None:
                 reason = "market_not_open" if halted else allowed.reason
                 if use_quote_feed and (reason in ("scalp_reference_move_missing", "scalp_reference_stale")
@@ -369,6 +402,8 @@ class OilDPaper:
             payload.update(strategy=self.policy.version,
                            wti_move_15s=reference.change_15s if reference is not None else None,
                            scalp_config=self.policy.config())
+            if self.policy.version == SCALP_V2.version and reference_at is not None:
+                payload["wti_reference_age_seconds_at_send"] = now - reference_at
         sent = await asyncio.to_thread(self.store.send, window, intent.signal_at, now, payload)
         if sent:
             self.sent = window.slug
@@ -526,7 +561,7 @@ async def run_oil_d_paper(directory, stop, snapshot, *, live_journal, book_updat
                         store = await asyncio.to_thread(PaperAccount, paper_path(directory), time.time(),
                                                         live_journal=live_journal)
                         strategy = await asyncio.to_thread(store.strategy)
-                        policy = POLICIES.get(strategy)
+                        policy = paper_scalp_policy(strategy)
                         scalp_data = ((await asyncio.to_thread(ScalpData, directory, policy.version))
                                       if policy is not None else None)
                         coverage = (await asyncio.to_thread(QuoteCoverage, directory)) if scalp_data is not None else None

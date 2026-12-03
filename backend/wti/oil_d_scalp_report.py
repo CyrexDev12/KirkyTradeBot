@@ -15,9 +15,9 @@ from .commodity import WTI
 from .live_books import EXIT_BUFFER
 from .live_exit_policy_books import exit_timeline, load_exit_books
 from .live_exit_policy_strategy import ExitPolicy, ReplayPosition, replay_exit_policy
-from .live_timing import as_decimal, readonly
+from .live_timing import as_decimal, distribution, number, readonly
 from .oil_d_paper_store import STARTING_BUDGET, paper_path
-from .oil_d_scalp import POLICIES, SCALP_DEPTH_SHARE, SCALP_EXIT_LATENCY
+from .oil_d_scalp import POLICIES, SCALP_DEPTH_SHARE, SCALP_EXIT_LATENCY, SCALP_V2
 from .oil_d_scalp_data import STRATEGY_VERSION, scalp_data_path
 from .oil_d_shadow_exits import official_payout
 from .paper_execution import ZERO, PaperExecution
@@ -61,8 +61,13 @@ def _journal(path, since, as_of):
 
 
 def _decisions(path, since, as_of, strategy=STRATEGY_VERSION):
+    rest = {"probes": 0, "attempts": 0, "fresh": 0, "used": 0, "results": {},
+            "fresh_rate": None, "seconds": distribution([])}
+    recorded = {"misses": 0, "fresh": 0, "used": 0, "eligible_windows": 0,
+                "results": {}, "fresh_rate": None}
     result = {"available": False, "samples": 0, "sampled_windows": 0, "candidate_windows": 0,
-              "eligible_windows": 0, "reasons": {}, "account_states": {}}
+              "eligible_windows": 0, "reasons": {}, "account_states": {}, "screening_rest": rest,
+              "screening_recorded": recorded}
     eligible = set()
     if not path.is_file():
         return result, eligible
@@ -71,16 +76,39 @@ def _decisions(path, since, as_of, strategy=STRATEGY_VERSION):
         if not _table(db, "decisions"):
             return result, eligible
         reasons, states, sampled, candidates = Counter(), Counter(), set(), set()
+        rest_results, rest_seconds = Counter(), []
+        recorded_results, recorded_eligible = Counter(), set()
         rows = db.execute(
             """
-            SELECT slug,reason,json_extract(payload,'$.account_state') FROM decisions
+            SELECT slug,reason,json_extract(payload,'$.account_state'),
+                   json_extract(payload,'$.screening_rest.result'),
+                   json_extract(payload,'$.screening_rest.attempted'),
+                   json_extract(payload,'$.screening_rest.seconds'),
+                   json_extract(payload,'$.book.source'),
+                   json_extract(payload,'$.screening_recorded')
+            FROM decisions
             WHERE at BETWEEN ? AND ? AND strategy_version=?
             """,
             (since, as_of, strategy),
         )
-        for slug, reason, state in rows:
+        for slug, reason, state, rest_result, attempted, seconds, book_source, recorded_result in rows:
             reasons[reason] += 1
             states[state or "unknown"] += 1
+            if rest_result is not None:
+                rest_results[rest_result] += 1
+                rest["used"] += book_source == "rest"
+                if attempted:
+                    rest["attempts"] += 1
+                    rest["fresh"] += rest_result == "usable"
+                    duration = number(seconds)
+                    if duration is not None and duration >= 0:
+                        rest_seconds.append(duration)
+            if recorded_result is not None:
+                recorded_results[recorded_result] += 1
+                if book_source == "recorded_rest":
+                    recorded["used"] += 1
+                    if slug is not None and reason == "scalp_candidate" and state == "flat":
+                        recorded_eligible.add(slug)
             if slug is None:
                 continue
             sampled.add(slug)
@@ -88,10 +116,93 @@ def _decisions(path, since, as_of, strategy=STRATEGY_VERSION):
                 candidates.add(slug)
                 if state == "flat":
                     eligible.add(slug)
+        rest.update(probes=sum(rest_results.values()), results=dict(rest_results), seconds=distribution(rest_seconds))
+        if rest["attempts"]:
+            rest["fresh_rate"] = rest["fresh"] / rest["attempts"]
+        misses = sum(recorded_results.values())
+        fresh = recorded_results["usable"]
+        recorded.update(misses=misses, fresh=fresh, eligible_windows=len(recorded_eligible),
+                        results=dict(recorded_results), fresh_rate=fresh / misses if misses else None)
         result.update(available=True, samples=sum(reasons.values()), sampled_windows=len(sampled),
                       candidate_windows=len(candidates), eligible_windows=len(eligible), reasons=dict(reasons),
                       account_states=dict(states))
     return result, eligible
+
+
+def _wti_reference_comparison(path, since, as_of, trades):
+    """Compare actual cutoff cohorts and classify the ages seen by the 4s policy."""
+    observed = {f"{cutoff}s": dict(screened_checks=0, qualified_windows=0, sent=0, fills=0)
+                for cutoff in (3, 4)}
+    qualified = {3: set(), 4: set()}
+    compatible_screens, unknown_screens = set(), set()
+    screen_ages = {}
+    actual_fills = dict(three_second_compatible=0, four_second_dependent=0, unknown=0)
+    if path.is_file():
+        with readonly(path) as db:
+            if _table(db, "decisions"):
+                rows = db.execute("""
+                    SELECT slug,at,reason,json_extract(payload,'$.account_state'),
+                           json_extract(payload,'$.config.max_reference_age'),
+                           json_extract(payload,'$.signal_at'),json_extract(payload,'$.reference.index_at'),
+                           json_extract(payload,'$.model_inputs.index_at')
+                    FROM decisions
+                    WHERE at BETWEEN ? AND ? AND strategy_version=?
+                """, (since, as_of, SCALP_V2.version))
+                for slug, at, reason, state, cutoff_raw, signal, reference, model in rows:
+                    cutoff = number(cutoff_raw)
+                    if cutoff not in (3, 4):
+                        continue
+                    observed[f"{cutoff:g}s"]["screened_checks"] += 1
+                    if slug is None or reason != "scalp_candidate" or state != "flat":
+                        continue
+                    qualified[cutoff].add(slug)
+                    if cutoff != 4:
+                        continue
+                    raw_at, model_at = number(reference), number(model)
+                    age = None
+                    if raw_at is not None and model_at is not None and 0 < max(raw_at, model_at) <= at:
+                        age = at - min(raw_at, model_at)
+                    if age is None or age > 4:
+                        unknown_screens.add(slug)
+                    else:
+                        if age <= 3:
+                            compatible_screens.add(slug)
+                        if signal is not None:
+                            screen_ages[(slug, signal)] = age
+
+    for cutoff, slugs in qualified.items():
+        observed[f"{cutoff}s"]["qualified_windows"] = len(slugs)
+    for trade in trades:
+        data = trade["payload"]
+        cutoff = number((data.get("scalp_config") or {}).get("max_reference_age"))
+        if cutoff not in (3, 4) or not since <= trade["sent_at"] <= as_of:
+            continue
+        cohort = observed[f"{cutoff:g}s"]
+        cohort["sent"] += 1
+        entry = data.get("entry") or {}
+        arrival = number(entry.get("arrival_at"))
+        if (as_decimal(entry.get("filled_quantity")) or ZERO) <= ZERO or (arrival is not None and arrival > as_of):
+            continue
+        cohort["fills"] += 1
+        if cutoff != 4:
+            continue
+        screen_age = screen_ages.get((trade["slug"], trade["signal_at"]))
+        send_age = number(data.get("wti_reference_age_seconds_at_send"))
+        if any(age is not None and 3 < age <= 4 for age in (screen_age, send_age)):
+            actual_fills["four_second_dependent"] += 1
+        elif screen_age is not None and send_age is not None and 0 <= send_age <= 3:
+            actual_fills["three_second_compatible"] += 1
+        else:
+            actual_fills["unknown"] += 1
+
+    return {
+        "observed": observed,
+        "same_observation_4s": {
+            "qualified_windows": len(qualified[4]), "three_second_screen_windows": len(compatible_screens),
+            "incremental_screen_windows": len(qualified[4] - compatible_screens - unknown_screens),
+            "unknown_screen_windows": len(unknown_screens - compatible_screens), "actual_fills": actual_fills,
+        },
+    }
 
 
 def _position(trade):
@@ -154,8 +265,8 @@ def report(directory, since, as_of):
     directory = Path(directory)
     started, balance, strategy, trades = _journal(paper_path(directory), since, as_of)
     start = max(since, started) if started is not None else since
-    decisions, eligible = _decisions(scalp_data_path(directory), start, as_of,
-                                     strategy if strategy in POLICIES else STRATEGY_VERSION)
+    decisions_path = scalp_data_path(directory)
+    decisions, eligible = _decisions(decisions_path, start, as_of, strategy if strategy in POLICIES else STRATEGY_VERSION)
     attempted = {trade["slug"] for trade in trades if start <= trade["sent_at"] <= as_of}
     tape = tape_path(directory)
     outcomes, exits, legacy_missing = Counter(), Counter(), Counter()
@@ -235,6 +346,7 @@ def report(directory, since, as_of):
         "latency_seconds": SCALP_EXIT_LATENCY, "depth_share": SCALP_DEPTH_SHARE, "markouts": horizons,
         "legacy_matched_trades": legacy_count, "actual_matched_net": actual_common,
         "legacy_matched_net": legacy_common, "legacy_exclusions": dict(legacy_missing),
+        "wti_reference_comparison": _wti_reference_comparison(decisions_path, start, as_of, trades),
     }
 
 
@@ -261,6 +373,28 @@ def main(argv=None):
     print(f"Decision samples {decisions['samples']} | windows {decisions['sampled_windows']} seen, "
           f"{decisions['candidate_windows']} candidates, {decisions['eligible_windows']} eligible, "
           f"{data['attempted_windows']} attempted, {data['filled_windows']} filled")
+    rest = decisions["screening_rest"]
+    fresh_rate = "n/a" if rest["fresh_rate"] is None else f"{rest['fresh_rate']:.1%}"
+    print(f"Screening REST | {rest['fresh']}/{rest['attempts']} fresh ({fresh_rate}) | {rest['used']} selected | "
+          f"{rest['probes']} probes | outcomes {rest['results']}")
+    if rest["seconds"]["samples"]:
+        print(f"Screening REST latency | median {rest['seconds']['median']:g}s | p95 {rest['seconds']['p95']:g}s")
+    recorded = decisions["screening_recorded"]
+    recorded_rate = "n/a" if recorded["fresh_rate"] is None else f"{recorded['fresh_rate']:.1%}"
+    print(f"Recorded REST screening | {recorded['fresh']}/{recorded['misses']} fresh ({recorded_rate}) | "
+          f"{recorded['used']} selected | {recorded['eligible_windows']} eligible windows | "
+          f"outcomes {recorded['results']}")
+    comparison = data["wti_reference_comparison"]
+    for cutoff, cohort in comparison["observed"].items():
+        print(f"WTI {cutoff} observed | {cohort['screened_checks']} checks | {cohort['qualified_windows']} qualified windows | "
+              f"{cohort['sent']} sent | {cohort['fills']} filled")
+    same = comparison["same_observation_4s"]
+    if same["qualified_windows"] or comparison["observed"]["4s"]["fills"]:
+        print(f"Same 4s screens | {same['three_second_screen_windows']} windows qualified at 3s | "
+              f"{same['incremental_screen_windows']} qualified only at 4s | {same['unknown_screen_windows']} unknown")
+        filled = same["actual_fills"]
+        print(f"Actual 4s fills | {filled['three_second_compatible']} had both observed ages within 3s | "
+              f"{filled['four_second_dependent']} needed 4s at an observed check | {filled['unknown']} unknown")
     print(f"Entry outcomes {data['entry_outcomes']} | eligible windows with no attempt {data['eligible_without_attempt']}")
     if data["fill_rate"] is not None:
         print(f"Entry fill rate {data['fill_rate']:.1%} of attempted windows")

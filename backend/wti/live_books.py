@@ -185,6 +185,13 @@ class LiveBooks:
         row = None if self.stream_only else self._recorded(slug, self.clock())
         return self._select_entry(slug, row, ready_at, observe, assess)[0]
 
+    def recorded_entry_snapshot(self, slug, requested_after, observe=None):
+        """Read a recorded REST book at the signal-screening age limit."""
+        if self.stream_only:
+            return None
+        row = self._recorded(slug, self.clock())
+        return self._select_local(slug, row, requested_after, observe, exchange_max_age=ENTRY_EXCHANGE_MAX_AGE)[0]
+
     def exit_snapshot(self, slug, requested_after=None):
         """Synchronously check the current exit book and raise on a confirmed stream closure."""
         row = None if self.stream_only else self._recorded(slug, self.clock())

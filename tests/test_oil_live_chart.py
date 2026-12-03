@@ -56,6 +56,29 @@ def test_empty_chart_and_private_endpoint(tmp_path, monkeypatch):
         assert [p["balance"] for p in result["points"]] == ["12", "12"]
 
 
+def test_trade_history_endpoint_is_private_and_read_only(tmp_path, monkeypatch):
+    from backend.app import app
+    monkeypatch.setenv("NFL_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("NFL_PAPER_OPERATOR_TOKEN", "local-test-token")
+    monkeypatch.delenv("NFL_PAPER_OPERATOR_TOKEN_FILE", raising=False)
+    headers = {"X-Paper-Operator-Token": "local-test-token"}
+    endpoint = "/api/wti/live/history"
+    path = live_path(tmp_path / "wti")
+    with closing(TestClient(app)) as client:
+        assert client.get(endpoint).status_code == 403
+        assert client.get(endpoint, headers=headers).json() == {"mode": "LIVE", "available": False, "trades": []}
+        assert not path.exists()
+        journal = LiveStore(path)
+        add_trade(journal, 10_000, ".20")
+        journal.disable(10_050, "operator pause")
+        data = client.get(endpoint, headers=headers, params={"limit": 1}).json()
+        row, = data["trades"]
+        assert data["mode"] == "LIVE" and data["available"]
+        assert row["slug"] == "wti-10000" and row["filled_quantity"] == "1"
+        assert not journal.enabled()
+        assert client.get(endpoint, headers=headers, params={"limit": 0}).status_code == 422
+
+
 def test_chart_respects_new_pilot_after_legacy_losses(tmp_path):
     from bot.oil_live import status_card
     now = 1_790_000_000

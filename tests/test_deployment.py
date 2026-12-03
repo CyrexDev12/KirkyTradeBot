@@ -50,6 +50,48 @@ def test_release_excludes_private_files_and_has_portable_permissions(tmp_path):
                 assert all(b"PRIVATE" not in package.extractfile(m).read() for m in package if m.isfile())
 
 
+def test_parlay_worker_uses_nfl_schedule_and_existing_outbox(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import closing
+    import signal
+    from types import SimpleNamespace
+
+    from backend.trading import parlay_worker
+    from backend.trading.store import Store
+
+    path = tmp_path / "paper.sqlite3"
+    health = tmp_path / "parlay.health.json"
+    games = [{"game_id": "fixture"}]
+    monkeypatch.setenv("NFL_PAPER_DB", str(path))
+    monkeypatch.setattr(parlay_worker, "HEALTH_PATH", health)
+    monkeypatch.setattr(parlay_worker, "schedules", lambda: games)
+    monkeypatch.setattr(parlay_worker, "schedule_rows", lambda rows: rows)
+
+    async def exercise():
+        callbacks = {}
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "add_signal_handler", callbacks.__setitem__)
+
+        def publisher(store):
+            def tick(rows, now):
+                assert rows == games and store.path == path
+                store.enqueue([{"publication_id": "fixture-board", "channel": "parlay", "revision": 1,
+                                "kind": "weekly_parlay", "payload": {"title": "fixture board"}}], now)
+                loop.call_soon_threadsafe(callbacks[signal.SIGTERM])
+
+            return SimpleNamespace(tick=tick)
+
+        monkeypatch.setattr(parlay_worker, "ParlayPublisher", publisher)
+        await asyncio.wait_for(parlay_worker.serve(), timeout=3)
+
+    asyncio.run(exercise())
+    assert json.loads(health.read_text())["last_heartbeat"]
+    store = Store(path)
+    assert store.publication("fixture-board")["channel"] == "parlay"
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT count(*) FROM ledger_events").fetchone()[0] == 0
+
+
 MOCK_DOCKER = r'''
 import json, os, pathlib, sys, tarfile
 sys.stdout.reconfigure(newline='\n')
@@ -62,9 +104,15 @@ def path(value):
     return pathlib.Path(value)
 if args[0] == 'inspect':
     if args[2] == '{{.Image}}': print('sha256:old-backend')
+    elif args[2] == '{{.State.Running}}': print('false' if args[-1] == 'old-crypto-worker' else 'true')
     elif '/data' in args[2]: print('nfl-fair-value_predictions')
     else: print('nfl-fair-value_bot-state')
 elif args[0] == 'image': pass
+elif args[0] == 'ps':
+    assert 'label=com.docker.compose.project=nfl-fair-value' in args
+    if 'label=com.docker.compose.service=updown-worker' in args: print('orphan-updown-worker')
+elif args[0] == 'stop':
+    assert args[1:] == ['--time', '60', 'orphan-updown-worker']
 elif args[0] == 'run':
     if '--entrypoint' in args:
         assert '--network' in args and args[args.index('--network')+1] == 'none'
@@ -82,7 +130,7 @@ elif args[0] == 'compose':
     index = next(i for i, value in enumerate(args) if value in actions)
     action, options = args[index], args[index+1:]
     rollback = any('rollback-images.yaml' in a for a in args)
-    if action == 'config' and '--services' in options: print('backend\nbot')
+    if action == 'config' and '--services' in options: print('backend\nbot\npaper-worker\ncrypto-worker')
     elif action == 'ps' and '-q' in options: print('old-' + options[-1])
     elif action == 'build' and failure == 'build': sys.exit(17)
     elif action == 'up' and failure == 'activation' and not rollback: sys.exit(19)
@@ -91,7 +139,7 @@ elif args[0] == 'compose':
             sys.exit(1 if failure in ('profiles', 'missing-profiles') else 0)
         if 'backend.trading.cli' in options and failure == 'profiles': sys.exit(21)
         if 'bot' in options:
-            assert 'api.paper_outbox()' in options[-1], 'Operator health check must send authentication'
+            assert 'api.paper_outbox(channels=["parlay"])' in options[-1], 'Verify the authenticated parlay outbox'
             assert 'api.oil_live("/chart", time="24h")' in options[-1], 'Deployment must verify the live chart endpoint'
             for endpoint in ('"/status"', '"/events", after=0, limit=1', '"/chart", time="24h"'):
                 assert f'api.oil_paper_test({endpoint})' in options[-1], 'Deployment must verify the paper account endpoints'
@@ -108,7 +156,8 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     (app / "backend").mkdir()
     (app / "backend/old.py").write_text("old release")
     (app / "bot").mkdir()
-    (app / "compose.yaml").write_text("name: nfl-fair-value\nservices:\n  backend: {}\n  bot: {}\n")
+    (app / "compose.yaml").write_text("name: nfl-fair-value\nservices:\n  backend: {}\n  bot: {}\n"
+                                     "  paper-worker: {}\n  crypto-worker: {}\n")
     (app / ".env").write_text("DISCORD_GUILD_ID=123\n")
     (app / ".secrets").mkdir()
     (app / ".secrets/discord_token.txt").write_text("existing-private-discord-value")
@@ -156,15 +205,20 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     assert (volume / 'preserved-state').read_text() == 'prediction and delivery history'
     calls = [json.loads(line) for line in log.read_text().splitlines()]
     assert not any('down' in call or 'prune' in call for call in calls)
-    rollback = any('up' in call and any('rollback-images.yaml' in a for a in call) for call in calls)
-    assert rollback == (failure in ('backup', 'activation', 'profiles'))
+    rollback = [call for call in calls if 'up' in call and any('rollback-images.yaml' in a for a in call)]
+    assert bool(rollback) == (failure in ('backup', 'activation', 'profiles'))
+    if rollback:
+        assert 'paper-worker' in rollback[0] and 'crypto-worker' not in rollback[0]
     if expected:
         assert (app / 'backend/old.py').read_text() == 'old release'
     else:
         assert not (app / 'backend/old.py').exists()
-        assert (app / 'backend/trading/worker.py').exists()
-        assert (app / 'backend/crypto/worker.py').exists()
-        assert any('up' in call and 'crypto-worker' in call and '--wait' in call for call in calls)
+        assert (app / 'backend/trading/parlay_worker.py').exists()
+        for service in ('paper-worker', 'crypto-worker', 'updown-worker'):
+            assert f'  {service}:' not in (app / 'compose.yaml').read_text()
+        activations = [call for call in calls if 'up' in call]
+        assert any('parlay-worker' in call and '--wait' in call for call in activations)
+        assert all(not {'paper-worker', 'crypto-worker', 'updown-worker'} & set(call) for call in activations)
         assert any('/api/players/projection' in call[-1] and '/api/graphs/team-points' in call[-1]
                    for call in calls if call[0] == 'compose' and 'exec' in call)
         assert 'Update complete.' in result.stdout
@@ -172,6 +226,7 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
         assert not any('stop' in call for call in calls)
         assert not any('up' in call for call in calls)
     else:
+        assert ['stop', '--time', '60', 'orphan-updown-worker'] in calls
         import_checks = [i for i, call in enumerate(calls) if call[0] == 'run' and '--entrypoint' in call]
         assert len(import_checks) == 3
         assert max(import_checks) < next(i for i, call in enumerate(calls) if 'stop' in call)
@@ -187,6 +242,8 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
         assert any('backend.updown.worker' in code and 'backend.gold.worker' in code
                    and 'backend.wti.worker' in code and 'backend.natgas.worker' in code
                    for code in import_commands)
+        if failure != 'imports':
+            assert any('import backend.trading.parlay_worker' in code for code in import_commands)
 
 
 @pytest.mark.skipif(not BASH or not Path(BASH).exists(), reason="Bash is required")

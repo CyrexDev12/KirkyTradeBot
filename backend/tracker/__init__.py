@@ -1,12 +1,9 @@
-"""Tracker: one read-only view over every paper-trading bot (data feed for Chief Beef Kirkey).
+"""Read-only tracker for the active commodity paper desks (data feed for Chief Beef Kirkey).
 
 It reads each desk's own journal and health file (it never writes to them) and
 returns, per desk, a traffic-light state plus balance, today's P&L, open risk and
 record, and a single normalized list of recent trades across all desks:
 
-* ``nfl``     — NFL Polymarket paper account (``backend.trading``)
-* ``btc``     — BTC spot paper bot on Coinbase (``backend.crypto``)
-* ``updown``  — Polymarket crypto Up/Down 15m (``backend.updown``)
 * ``gold``    — Polymarket gold Up/Down 5m/15m/1h (``backend.gold``)
 * ``oil-A`` … ``oil-E`` — Polymarket WTI crude Up/Down, one desk per competing model (``backend.wti``)
 * ``gas-A`` … ``gas-E`` — Polymarket natural gas Up/Down, one desk per competing model (``backend.natgas``)
@@ -20,12 +17,10 @@ from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
-PHOENIX = ZoneInfo("America/Phoenix")
 CLOSED_STATUSES = ("WIN", "LOSS", "OUT", "TARGET", "STOP", "FLAT")
-STALE_SECONDS = {"nfl": 120, "btc": 180, "updown": 180, "gold": 180, "oil": 180, "gas": 180}
+STALE_SECONDS = 180
 DRAWDOWN_WARN = 0.20  # warn when balance is 20% or more below where the desk started
 
 
@@ -53,7 +48,7 @@ def _desk(desk_id, name, emoji, now, health, **fields):
     notes = list(fields.pop("notes", []))
     if health is None:
         state, notes = "down", ["worker not running (no heartbeat file)"] + notes
-    elif age is None or age > STALE_SECONDS.get(desk_id.split("-")[0], 180):
+    elif age is None or age > STALE_SECONDS:
         state = "down"
         notes = [f"no heartbeat for {int(age // 60) if age else '?'} min"] + notes
     else:
@@ -65,91 +60,6 @@ def _desk(desk_id, name, emoji, now, health, **fields):
         notes.append(f"down {1 - balance / start:.0%} from its starting balance")
     return {"id": desk_id, "name": name, "emoji": emoji, "state": state, "heartbeat_age_s": age,
             "notes": notes, **fields}
-
-
-# ---------------------------------------------------------------- NFL desk
-def _nfl(now, limit=40):
-    from ..trading.api import cfg, store
-    from ..trading.worker import HEALTH_PATH
-
-    health = _read_health(HEALTH_PATH)
-    engine = store().load_engine(cfg())
-    acct = engine.account(now)
-    s = engine.state
-    trades = []
-    for tid, pos in s.positions.items():
-        plan = s.plans.get(tid)
-        if not plan or pos.qty_bought <= 0:
-            continue
-        closed = pos.status == "CLOSED"
-        pnl = float(pos.realized) if closed else None
-        trades.append({"desk": "nfl", "id": tid, "market": f"{plan.game_id} · {plan.market_type}",
-                       "side": str(plan.selected_outcome).upper(), "stake": float(pos.total_cost),
-                       "status": ("WIN" if pnl > 0 else "LOSS" if pnl < 0 else "FLAT") if closed else "OPEN",
-                       "pnl": pnl, "at": (pos.last_entry_fill_at.isoformat() if pos.last_entry_fill_at else None)})
-    for order in acct["working_entries"]:
-        plan = s.plans.get(order["trade_id"])
-        if plan and order["trade_id"] not in s.positions:
-            trades.append({"desk": "nfl", "id": order["trade_id"], "market": f"{plan.game_id} · {plan.market_type}",
-                           "side": str(plan.selected_outcome).upper(), "stake": float(order["reserved"]),
-                           "status": "WORKING", "pnl": None, "at": None})
-    notes, warn = [], False
-    if acct["paused"]:
-        warn = True
-        notes.append(f"paused: {acct.get('pause_reason') or 'operator'}")
-    if health and health.get("last_error"):
-        warn = True
-        notes.append(f"last error: {str(health['last_error'])[:120]}")
-    if health and health.get("phase"):
-        notes.append(f"phase: {health['phase']}")
-    start = float(acct["starting_equity"]) if acct.get("starting_equity") else None
-    open_positions = [p for p in acct["positions"]]
-    return _desk("nfl", "NFL Polymarket", "🏈", now, health, warn=warn, notes=notes,
-                 starting_balance=start, balance=float(acct["equity"]),
-                 realized_pnl=float(acct["realized_pnl"]), today_pnl=None,
-                 open_count=len(open_positions) + len(acct["working_entries"]),
-                 at_risk=sum(float(p["cost_basis"]) for p in open_positions) + float(acct["reserved"]),
-                 record=_record(trades)), trades
-
-
-# ---------------------------------------------------------------- BTC spot
-def _btc(now, limit=40):
-    from ..crypto import strategy as spot
-    from ..crypto.api import store
-    from ..crypto.store import data_directory
-
-    health = _read_health(data_directory() / "health.json")
-    acct = store().account()
-    rows = store().trades(limit)
-    today_key = now.astimezone(PHOENIX).date().isoformat()
-    with store().transaction() as db:
-        today = db.execute("SELECT coalesce(sum(net_pnl),0) FROM decisions WHERE local_day=?", (today_key,)).fetchone()[0]
-    trades = []
-    for t in rows:
-        if t.get("status") not in ("OPEN", "CLOSED"):
-            continue
-        pnl = t.get("net_pnl") if t["status"] == "CLOSED" else None
-        trades.append({"desk": "btc", "id": t["slot_at"], "market": "BTC-USD spot", "side": t.get("direction"),
-                       "stake": round(t.get("entry_price", 0) * t.get("quantity", 0), 4),
-                       "status": ("WIN" if pnl > 0 else "LOSS" if pnl < 0 else "FLAT") if pnl is not None else "OPEN",
-                       "pnl": pnl, "exit": t.get("exit_reason"), "at": t.get("closed_at") or t.get("opened_at")})
-    limit = spot.SETTINGS.daily_loss_limit
-    notes, warn = [], False
-    if health and health.get("last_error"):
-        warn = True
-        notes.append(f"last error: {str(health['last_error'])[:120]}")
-    if today <= -limit * (acct["balance"] - today):
-        warn = True
-        notes.append(f"hit its {limit:.0%} daily loss limit")
-    latest = acct.get("latest_decision") or {}
-    if latest.get("status") == "SKIPPED" and latest.get("reason"):
-        notes.append(f"last window skipped: {latest['reason']}")
-    pos = acct.get("open_trade")
-    return _desk("btc", "BTC spot (Coinbase)", "₿", now, health, warn=warn, notes=notes,
-                 starting_balance=acct["starting_balance"], balance=acct["balance"],
-                 realized_pnl=acct["realized_pnl"], today_pnl=round(today, 4), open_count=1 if pos else 0,
-                 at_risk=round(pos["risk_at_stop"], 4) if pos and pos.get("risk_at_stop") else 0.0,
-                 record=_record(trades)), trades
 
 
 # ---------------------------------------------------------------- Up/Down desks
@@ -191,16 +101,6 @@ def _updown_like(desk_id, name, emoji, store, health_path, settings, now, limit=
                  open_count=len(acct["open_trades"]), at_risk=acct["open_stake"], record=_record(trades)), trades
 
 
-def _updown(now, limit=40):
-    from ..updown.api import _store
-    from ..updown.store import data_directory
-    from ..updown.strategy import SETTINGS
-
-    directory = data_directory()
-    return _updown_like("updown", "Crypto Up/Down 15m", "🎲", _store(directory / "paper.sqlite3"),
-                        directory / "health.json", SETTINGS, now, limit)
-
-
 def _gold(now, limit=40):
     from ..gold import SETTINGS, data_directory
     from ..updown.api import _store
@@ -234,9 +134,7 @@ def _energy_collectors():
                  for c in (WTI, NATGAS) for m in c.models() if m in MODEL_INFO)
 
 
-COLLECTORS = (("nfl", "NFL Polymarket", "🏈", _nfl), ("btc", "BTC spot (Coinbase)", "₿", _btc),
-              ("updown", "Crypto Up/Down 15m", "🎲", _updown), ("gold", "Gold Up/Down", "🥇", _gold),
-              *_energy_collectors())
+COLLECTORS = (("gold", "Gold Up/Down", "🥇", _gold), *_energy_collectors())
 
 
 def collect(now: datetime | None = None, collectors=COLLECTORS, limit: int = 40):

@@ -4,19 +4,15 @@ Local, read-only NFL pregame analytics dashboard. It estimates each team's full-
 
 ## Run
 
-The Discord companion provides pregame alerts, matchup buttons, weekly NFL parlays, and separate NFL and BTC paper accounts. Use `/parlay` for the informational weekly card, `/account` for NFL and `/crypto-account` for BTC. A server manager sets publication channels with `/paper-channels set`. The live Azure VM is in Mexico Central. See the [existing VM update guide](deploy/UPDATE_AZURE.md) or the [new installation guide](deploy/README.md).
+The Discord companion provides pregame alerts, matchup and player stats, and weekly NFL parlays. Use `/parlay` for the informational weekly card. A server manager can set publication channels with `/paper-channels set`. The Azure VM is in Mexico Central. See the [existing VM update guide](deploy/UPDATE_AZURE.md) or the [new installation guide](deploy/README.md).
 
-Run `/paper-channels setup` as a server manager and choose a BTC channel and a weekly parlay channel. Use `/paper-channels show` to check the destinations. The bot saves these choices across restarts.
+Use `/paper-channels setup` to choose a weekly parlay channel and `/paper-channels show` to check configured destinations. The bot saves these choices across restarts.
 
 The weekly NFL board mixes two shorter two-leg tickets with a three-, four- and five-leg ticket when the slate qualifies. Each ticket uses different games within it. A moneyline or over/under leg needs at least 55% support from both the gradient and Monte Carlo models. The board shows both forecasts alongside each leg’s American and decimal odds. It lists each ticket’s model hit chance, rating and risk score. The hit estimate multiplies the weaker forecast on each leg, assumes independence between games and treats moneyline results as conditional on a decisive game. The rating follows the weakest leg. Risk rises as the chance of landing every pick falls.
 
 The payout multiplier is the product of the exact selections’ NFLverse reference decimal odds. For example, two picks at −200 each yield 1.50 × 1.50 = 2.25×, or +125 combined. A winning $10 example returns $22.50 including the stake. The break-even percentage is one divided by the multiplier. The schedule has no sportsbook promotional-boost terms or guaranteed parlay quote. Missing prices are shown individually and the combined payout is available when every leg is priced. Parlays are informational and do not create positions. [NFLverse schedule fields](https://nflreadr.nflverse.com/articles/dictionary_schedules.html)
 
-The BTC worker evaluates every 15-minute window (:00, :15, :30, :45) around the clock by default. `CRYPTO_TRADING_HOURS=6-9` and `CRYPTO_WINDOW_MINUTES=30` restore the original six morning slots in `America/Phoenix`. It uses eight hours of completed five-minute Coinbase BTC-USD candles to form 15-minute trend and volatility estimates. Each slot can produce a paper long, a paper short, or a skip with a reason. The BTC channel receives entries, exits and skips after setup. Use `/crypto-trades` for recent history. [Coinbase candle format](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles)
-
-The BTC account starts at $100. Position sizing reduces the amount as trend quality declines. At full strength, the position is capped at 50% of balance and the planned loss at the stop at 1.5% (`CRYPTO_MAX_POSITION`, `CRYPTO_RISK_PER_TRADE`). The target is "any profit": the nearest price that still nets 0.05% of the position after both fees and slippage (`CRYPTO_MIN_PROFIT`). A 5% daily realized loss pauses further entries that Arizona day (`CRYPTO_DAILY_LOSS_LIMIT`). Every entry card states the dollar loss at the stop, the position size and the daily limit. The simulation crosses the observed spread and assumes a 0.4% fee (`CRYPTO_FEE_RATE`; US Coinbase Advanced lists 0.50% maker / 0.90% taker at the entry tier) and 0.02% slippage per side. A replay of Nov 5–22, 2026 with these settings lost money (fees exceed the trend signal's edge), so treat it as an experiment. It skips signals whose target is more than three recent average ranges away. Open positions close on an observed stop or target, or on the first usable quote at or after the 15-minute window ends. Prices can move through a stop between observations. These are paper strategy assumptions with no established profitability record.
-
-The separate **Polymarket Up/Down** paper bot (`backend/updown`, see [docs/UPDOWN.md](docs/UPDOWN.md)) prices BTC, ETH and SOL 15-minute Up/Down contracts from the settlement index with Coinbase as a cross-check, and posts its entries and settlements to the same crypto channel. Use `/updown-account`, `/updown-trades` and `/updown-stats`.
+The NFL paper account, Coinbase BTC paper desk, and Polymarket crypto Up/Down paper desk are retired. Their journals are retained for historical analysis. The parlay board has its own worker.
 
 The **gold** paper desk ([docs/GOLD.md](docs/GOLD.md)) runs the same engine on Polymarket's Gold Up or Down 15-minute and hourly markets (5-minute too once listed), with Coinbase PAXG-USD as the cross-check. Pick a channel with `/paper-channels set gold`; it posts every pick and its win, loss or early out. Use `/gold-picks`, `/gold-results`, `/gold-stats` and `/gold-account`.
 
@@ -24,12 +20,10 @@ The **🛢️ WTI crude oil** paper desk ([docs/OIL.md](docs/OIL.md)) trades Pol
 
 The **🔥 natural gas** desk runs the same engine on Polymarket's Natural Gas Up or Down 15-minute, hourly and daily markets. It has its own five model accounts, the gas news calendar (EIA storage report Thursday, NOAA weather outlooks, rig count) and gas contract dates. Use `/paper-channels set gas` and `/gas leaderboard`. Both desks are described in [docs/OIL.md](docs/OIL.md).
 
-**🎖️ Chief Beef Kirkey** ([docs/TRACKER.md](docs/TRACKER.md)) tracks every paper bot: NFL, BTC spot, crypto Up/Down and gold.
+**🎖️ Chief Beef Kirkey** ([docs/TRACKER.md](docs/TRACKER.md)) tracks the Gold, WTI crude oil, and natural gas paper desks.
 - **Commands:** `/chiefkirkey status`, `/chiefkirkey trades`, `/chiefkirkey bot`, `/chiefkirkey fullroster` (every trade by every bot, as clean tables) and `/chiefkirkey alerts`.
 - **Channel feed** (`/paper-channels set chief`): new trades and results, alerts when a bot goes down or hits a loss limit, and 8 AM / 8 PM Arizona status reports.
 - **Data:** it reads the read-only `/api/tracker/status`, `/api/tracker/trades` and `/api/tracker/roster` endpoints.
-
-`/crypto-stats` shows lifetime wins, losses, break-evens, and profit after costs. Win rate divides profitable trades by all closed trades. Skips and open positions are counted separately. To adjust its next position, the worker looks at up to 40 recent trades in the same direction and Arizona hour over 90 days. With at least 20 usable outcomes, under 40% wins, and losses on average per dollar at risk in both halves of the sample, it halves the usual size. It can return to its usual size as evidence changes. Delayed exits more than a minute past the window count toward lifetime results only.
 
 Requires Python 3.11 or newer. From this directory:
 

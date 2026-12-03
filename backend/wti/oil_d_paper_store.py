@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 
-from .live_timing import readonly
+from .live_timing import as_decimal, number, readonly
 
 
 STARTING_BUDGET = Decimal("100.00")
@@ -244,12 +244,29 @@ class PaperAccount:
             skips = db.execute("SELECT count(*) FROM entry_skips WHERE at>? AND at<=?", (since, now)).fetchone()[0]
             closes = db.execute("""SELECT count(*) FROM trades
                                 WHERE state='closed' AND closed_at>? AND closed_at<=?""", (since, now)).fetchone()[0]
-            message = (f"Worker online and {status['state']} · {orders} paper orders sent · "
-                       f"{skips} entry skips · {closes} closes since the last activity check.")
+            baseline_orders, baseline_fills, baseline_closes, fills = db.execute("""SELECT count(*),
+                count(*) FILTER (WHERE filled),
+                count(*) FILTER (WHERE state='closed' AND closed_at BETWEEN ? AND ?),
+                count(*) FILTER (WHERE filled AND entry_at>? AND entry_at<=?)
+                FROM (SELECT state,closed_at,
+                       state IN ('open','settling','closed')
+                           AND CAST(json_extract(payload,'$.entry.filled_quantity') AS REAL)>0 AS filled,
+                       max(sent_at,coalesce(CAST(json_extract(payload,'$.entry.arrival_at') AS REAL),sent_at)) AS entry_at
+                      FROM trades WHERE sent_at BETWEEN ? AND ?)""",
+                (started, now, since, now, started, now)).fetchone()
+            baseline_skips = db.execute("SELECT count(*) FROM entry_skips WHERE at BETWEEN ? AND ?",
+                                        (started, now)).fetchone()[0]
+            latest = _filled_history(db, started, now, limit=1)
+            message = (f"Worker online and {status['state']}\n"
+                       f"Orders sent {orders} · Entries filled {fills} · Skipped signals {skips} · Trades closed {closes}")
             if decisions_path is not None and decisions_path.is_file():
                 message += "\n" + _decision_activity(decisions_path, since, now)
             self._event(db, "activity_update", now, {
                 "entries_allowed": bool(status["entries_allowed"]), "message": message,
+                "period_since": _iso(since),
+                "baseline_totals": {"orders_sent": baseline_orders, "filled_entries": baseline_fills,
+                                    "closed_trades": baseline_closes, "skipped_signals": baseline_skips},
+                "latest_trade": latest[0] if latest else None,
             })
             return now + ACTIVITY_SECONDS
 
@@ -380,6 +397,51 @@ def events(path, after=0, limit=50):
                             for key, at, kind, data in db.execute("""SELECT id,at,kind,payload FROM events
                              WHERE id>? ORDER BY id LIMIT ?""", (after, limit))]
     return result
+
+
+def _filled_history(db, started, now, limit):
+    trades = []
+    rows = db.execute("""SELECT slug,sent_at,state,payload FROM trades
+                         WHERE sent_at BETWEEN ? AND ? AND state IN ('open','settling','closed')
+                         ORDER BY sent_at DESC,slug""", (started, now))
+    for slug, sent_at, state, raw in rows:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict) or not isinstance(entry := data.get("entry"), dict):
+            continue
+        side = data.get("side")
+        quantity, price = as_decimal(entry.get("filled_quantity")), as_decimal(entry.get("average_price"))
+        if not slug or side not in ("UP", "DOWN") or quantity is None or quantity <= ZERO:
+            continue
+        arrival = number(entry.get("arrival_at"))
+        entry_at = max(sent_at, arrival) if arrival is not None else sent_at
+        if entry_at > now:
+            continue
+        net = as_decimal(data.get("net_pnl")) if state == "closed" else None
+        trades.append({"slug": slug, "side": side, "entry_at": _iso(entry_at), "filled_quantity": str(quantity),
+                       "average_price": str(price) if price is not None and ZERO < price < 1 else None,
+                       "state": state, "net_pnl": str(net) if net is not None else None})
+        if len(trades) == limit:
+            break
+    return trades
+
+
+def history(path, now, limit=10):
+    """Read the most recent filled positions from the active baseline."""
+    unavailable = {"available": False, "trades": []}
+    path = Path(path)
+    if not path.is_file():
+        return unavailable
+    with readonly(path) as db:
+        db.execute("BEGIN")
+        if not all(_has_table(db, table) for table in ("account", "trades")):
+            return unavailable
+        account = db.execute("SELECT started_at FROM account WHERE id=1").fetchone()
+        if account is None or account[0] > now:
+            return unavailable
+        return {"available": True, "trades": _filled_history(db, account[0], now, limit)}
 
 
 def report(path, since, now, *, detail=False):

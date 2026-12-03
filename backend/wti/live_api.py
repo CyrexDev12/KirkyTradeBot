@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from ..trading.api import operator
 from .commodity import WTI
 from .live_chart import ChartTime, chart
-from .live_store import LiveStore, live_path
+from .live_store import LiveStore, live_path, trade_history
 
 router = APIRouter(prefix="/api/wti/live", tags=["Oil D live operator"])
 
@@ -48,6 +48,12 @@ def live_status(x_paper_operator_token: str | None = Header(None)):
 def live_chart(time: ChartTime = "24h", x_paper_operator_token: str | None = Header(None)):
     operator(x_paper_operator_token)
     return chart(live_path(WTI.directory()), time, datetime.now(timezone.utc).timestamp())
+
+
+@router.get("/history")
+def live_history(limit: int = Query(10, ge=1, le=10), x_paper_operator_token: str | None = Header(None)):
+    operator(x_paper_operator_token)
+    return trade_history(live_path(WTI.directory()), limit)
 
 
 @router.get("/events")

@@ -28,7 +28,7 @@ def paper_api(tmp_path, monkeypatch):
 
 def test_operator_routes_wait_for_the_worker_without_writing_a_journal(paper_api):
     client, path = paper_api
-    for endpoint in ("/status", "/events", "/chart"):
+    for endpoint in ("/status", "/events", "/chart", "/history"):
         assert client.get(BASE + endpoint).status_code == 403
     result = client.get(BASE + "/status", headers=HEADERS).json()
     assert result["state"] == "waiting" and result["mode"] == "PAPER_ONLY"
@@ -36,8 +36,12 @@ def test_operator_routes_wait_for_the_worker_without_writing_a_journal(paper_api
     assert (Decimal(result["entry_cap"]), Decimal(result["loss_cap"])) == (10, 20)
     assert client.get(BASE + "/chart", headers=HEADERS).json()["available"] is False
     assert client.get(BASE + "/events", headers=HEADERS).json() == {"events": [], "latest_id": 0}
+    assert client.get(BASE + "/history", headers=HEADERS).json() == {
+        "mode": "PAPER_ONLY", "available": False, "trades": [],
+    }
     assert client.get(BASE + "/chart?time=bad", headers=HEADERS).status_code == 422
     assert client.get(BASE + "/events?limit=101", headers=HEADERS).status_code == 422
+    assert client.get(BASE + "/history?limit=11", headers=HEADERS).status_code == 422
     assert not path.exists()
 
     path.parent.mkdir(parents=True)
@@ -111,3 +115,43 @@ def test_events_preserve_cursor_and_stale_heartbeat_blocks_entries(paper_api):
     assert result["latest_id"] == 3 and [(event["id"], event["kind"]) for event in result["events"]] == [(2, "entry")]
     assert result["events"][0]["side"] == "UP"
     assert client.get(BASE + "/events?after=3", headers=HEADERS).json() == {"events": [], "latest_id": 3}
+
+
+def test_history_shows_recent_verified_fills_from_current_baseline(paper_api):
+    client, path = paper_api
+    now = int(time.time())
+    PaperAccount(path, now - 1800)
+    empty = client.get(BASE + "/history", headers=HEADERS).json()
+    assert empty == {"mode": "PAPER_ONLY", "available": True, "trades": []}
+
+    def position(slug, at, state, *, quantity="1", arrival=None):
+        entry = {"filled_quantity": quantity, "average_price": ".43"}
+        if arrival is not None:
+            entry["arrival_at"] = arrival
+        data = {"side": "DOWN", "entry": entry, "net_pnl": "-.11", "private_evidence": "hidden"}
+        closed = at + 1 if state != "open" else None
+        return slug, at, at + 900, at, at, closed or at, closed, state, json.dumps(data)
+
+    with closing(sqlite3.connect(path)) as db, db:
+        rows = [position(f"closed-{i}", now - 180 + i * 10, "closed") for i in range(12)]
+        rows.extend((
+            position("prior-baseline", now - 1900, "closed"),
+            position("unfilled", now - 5, "no_fill", quantity="0"),
+            position("partial", now - 10, "open", quantity=".50", arrival=now - 9.5),
+            position("zero-size", now - 3, "closed", quantity="0"),
+        ))
+        db.executemany("INSERT INTO trades VALUES(?,?,?,?,?,?,?,?,?)", rows)
+
+    result = client.get(BASE + "/history", headers=HEADERS).json()
+    assert result["available"] and result["mode"] == "PAPER_ONLY"
+    assert [trade["slug"] for trade in result["trades"]] == ["partial", *(f"closed-{i}" for i in range(11, 2, -1))]
+    assert result["trades"][0] == {
+        "slug": "partial", "side": "DOWN", "entry_at": datetime.fromtimestamp(now - 9.5, timezone.utc).isoformat(),
+        "filled_quantity": "0.50", "average_price": "0.43", "state": "open", "net_pnl": None,
+    }
+    assert result["trades"][1]["net_pnl"] == "-0.11"
+    assert result["trades"][1]["entry_at"] == datetime.fromtimestamp(now - 70, timezone.utc).isoformat()
+    assert client.get(BASE + "/history?limit=1", headers=HEADERS).json()["trades"] == result["trades"][:1]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM trades WHERE sent_at>=?", (now - 1800,))
+    assert client.get(BASE + "/history", headers=HEADERS).json()["trades"] == []
