@@ -187,7 +187,8 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
                                  "paper-channels","parlay",
                                  "gold-account","gold-results","gold-stats","gold-picks","chiefkirkey","oil","oil-live",
                                  "oilpaperlivetest","oilpaperlivetestchannel","oillivepapertradehistory",
-                                 "oillivepapertradehistroy","oillivetradehistory","gas","player-stats","pygraph"}
+                                 "oillivepapertradehistroy","oillivetradehistory","gas","player-stats","pygraph",
+                                 "sendtocuckchair"}
         assert bot.intents.value == 1
         for command in commands.values():
             command.to_dict(bot.tree)

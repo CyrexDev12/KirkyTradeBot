@@ -33,7 +33,15 @@ MODEL_INFO = {
     "C": ("Trend follower", "Leans with the trend when the 5- and 20-minute averages agree"),
     "D": ("Market blend", "Halfway between model A and the order book's price"),
     "E": ("News-aware", "Fast volatility plus the move scheduled releases can add, and extra caution after shocks"),
+    "CUCK": ("Cuck rule", "Hourly windows only: in the last 12 minutes, buys when the market blend (D) beats the ask "
+                          "by 11c+ after the fee, then holds to settlement"),
 }
+
+# The cuck rule's own risk settings (see docs/CUCK_RULE.md). Backtested on Polymarket's 1-minute ask history
+# for every WTI 15-minute and hourly window, Nov 23 - Dec 2, 2026: 15-minute windows showed no edge at any
+# threshold, while hourly windows in their last 12 minutes did, out of sample and with stale oil prices.
+CUCK = "CUCK"
+CUCK_DEFAULTS = {"MIN_EDGE": 0.11, "LAST_SECONDS": 720, "STOP_BEFORE_END": 30, "PRICE_RANGE": "0.10-0.90"}
 
 
 def _closes(minutes):
@@ -121,6 +129,10 @@ class ModelSet:
             return p
         mid = (book.yes_bids[0][0] + book.yes_offers[0][0]) / 2
         return 1 / (1 + math.exp(-(0.5 * _logit(p) + 0.5 * _logit(mid))))
+
+    # -- CUCK: the market blend, traded only where the backtest found an edge (hourly, late) ---
+    def model_cuck(self, ptb, price, tau, closes, book, now, end):
+        return self.model_d(ptb, price, tau, closes, book, now, end)
 
     # -- E: news-aware ---------------------------------------------------------------------
     def model_e(self, ptb, price, tau, closes, book, now, end):

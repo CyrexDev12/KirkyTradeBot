@@ -7,4 +7,4 @@ from . import SETTINGS, data_directory
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(serve(data_directory(), SETTINGS, "Gold"))
+    asyncio.run(serve(data_directory(), SETTINGS, "Gold", halt_key="gold"))

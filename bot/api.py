@@ -83,6 +83,12 @@ class PredictionAPI:
         response.raise_for_status()
         return response.json()
 
+    async def cuck_chair(self, actor, *, release=False):
+        response = await self.client.post("/api/control/cuckchair", json={"actor": actor, "release": release},
+                                          headers=self._operator_headers())
+        response.raise_for_status()
+        return response.json()
+
     async def oil_paper_test(self, path, **params):
         response = await self.client.get("/api/wti/paper-execution" + path,
                                          headers=self._operator_headers(), params=params)

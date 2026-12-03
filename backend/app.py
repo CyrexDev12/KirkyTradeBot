@@ -26,6 +26,7 @@ from .wti.api import router as wti_router
 from .wti.live_api import router as wti_live_router
 from .wti.oil_d_paper_api import router as wti_execution_paper_router
 from .natgas.api import router as natgas_router
+from .control_api import router as control_router
 from .player_api import router as player_router
 from .team_graph import router as team_graph_router
 from .totals import (
@@ -50,6 +51,7 @@ app.include_router(wti_live_router)
 app.include_router(wti_execution_paper_router)
 app.include_router(wti_router)
 app.include_router(natgas_router)
+app.include_router(control_router)
 logger = logging.getLogger(__name__)
 _refresh_task = None
 _mc_task = None

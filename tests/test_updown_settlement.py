@@ -7,7 +7,7 @@ import pytest
 
 from backend.updown.feed import Feed, FeedError, Settlement
 from backend.updown.store import Store
-from backend.updown.strategy import Decision, Settings, Window, crypto_products, futures_products
+from backend.updown.strategy import Book, Decision, Settings, Window, crypto_products, futures_products
 from backend.updown.worker import Worker
 from bot.updown import result_label
 
@@ -110,3 +110,57 @@ def test_old_pending_calibration_windows_do_not_block_new_results(tmp_path):
     asyncio.run(worker._resolve_windows())
     assert store.stats()["windows_resolved"] == 1
     assert len(store.unresolved_windows({product.key: int(now[0])})) == 5
+
+
+@pytest.mark.parametrize(("asset", "decimals", "price_to_beat"), [("wti", 2, 80.15), ("natgas", 4, 3.2678)])
+def test_legacy_daily_energy_trade_keeps_exit_and_settlement_checks(tmp_path, asset, decimals, price_to_beat):
+    daily = futures_products(asset, ("1d",), decimals)[0]
+    start = int(datetime.fromisoformat("2026-11-22T23:15:00+00:00").timestamp())
+    end = int(datetime.fromisoformat("2026-11-23T22:00:00+00:00").timestamp())
+    now = [end - 60]
+    window = Window(asset, f"{asset}-daily-test", start, end, price_to_beat,
+                    "MARKET_STATUS_OPEN", 0.095, "1d", "point")
+    store = Store(tmp_path / "paper.sqlite3")
+    decision = Decision("BUY", "daily entry before the defaults changed", side="UP", price=0.4,
+                        quantity=5, fee=0.1, cost=2.1)
+    store.open(window, decision, start + 300)
+
+    class DailyFeed:
+        def __init__(self):
+            self.entry_checks = set()
+            self.exit_checks = []
+            self.settlement_checks = []
+
+        async def window(self, product, start):
+            self.entry_checks.add(product.key)
+            raise FeedError("no entry market for this test")
+
+        async def seconds(self, ids):
+            return {}
+
+        async def minutes(self, ids):
+            return {}
+
+        async def book(self, slug):
+            self.exit_checks.append(slug)
+            return Book(((0.39, 20),), ((0.41, 20),), now[0])
+
+        async def settlement(self, product, start):
+            self.settlement_checks.append((product, start))
+            return Settlement(window.slug, 1, price_to_beat, price_to_beat + 0.01)
+
+    feed = DailyFeed()
+    worker = Worker(store, feed, Settings.from_env({}, prefix=asset.upper()), clock=lambda: now[0])
+    asyncio.run(worker.tick())
+    assert feed.exit_checks == [window.slug]
+    assert len(store.open_trades()) == 1
+    assert feed.settlement_checks == []
+
+    now[0] = end + 1
+    asyncio.run(worker.tick())
+    assert feed.entry_checks == {f"{asset}-15m", f"{asset}-1h"}
+    assert feed.settlement_checks == [(daily, start)]
+    assert store.open_trades() == []
+    [closed] = store.trades(1)
+    assert closed["settlement_source"] == "polymarket"
+    assert closed["net_pnl"] == pytest.approx(2.9)

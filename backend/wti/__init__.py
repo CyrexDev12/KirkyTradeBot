@@ -6,7 +6,8 @@ price-shock awareness (``events.py``). ``commodity.py`` holds what differs per c
 
 Settings (``WTI_*`` for crude, ``NATGAS_*`` for gas; defaults match the gold desk unless noted):
 
-* ``WTI_HORIZONS`` / ``NATGAS_HORIZONS`` [15m,1h; add 1d for the daily window] · ``WTI_MODELS`` [A,B,C,D,E] · ``WTI_LEAD_MODEL`` [E] — the
+* ``WTI_HORIZONS`` / ``NATGAS_HORIZONS`` [15m,1h; add 1d for the daily window]
+* ``WTI_MODELS`` [A,B,C,D,E] (add ``CUCK`` for the hourly rule's paper account) · ``WTI_LEAD_MODEL`` [E] — the
   model whose picks post to the Discord oil channel (all models trade on paper either way)
 * ``WTI_NEWS_HOLD_BEFORE`` [120] / ``WTI_NEWS_HOLD_AFTER`` [60] — seconds around a high-impact
   release with no new entries
@@ -15,6 +16,8 @@ Settings (``WTI_*`` for crude, ``NATGAS_*`` for gas; defaults match the gold des
 * ``WTI_SHOCK_COOLDOWN`` [60] / ``WTI_ROLL_COOLDOWN`` [1800] — seconds with no new entries after
   a detected price shock / possible contract switch
 * plus the shared ``WTI_MIN_EDGE``, ``WTI_MAX_STAKE``, ``WTI_TAKE_PROFIT``, ``WTI_STOP_LOSS``…
+* the cuck rule (Oil D's hourly leg in the live pilot, docs/CUCK_RULE.md) has its own ``WTI_CUCK_MIN_EDGE`` [0.11],
+  ``WTI_CUCK_LAST_SECONDS`` [720], ``WTI_CUCK_STOP_BEFORE_END`` [30], ``WTI_CUCK_PRICE_RANGE`` [0.10-0.90]
 """
 from __future__ import annotations
 

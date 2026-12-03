@@ -7,6 +7,7 @@ import signal as os_signal
 
 import httpx
 
+from ..control import halted
 from .market import DataUnavailable, Market
 from .store import Store, data_directory
 from .strategy import ENTRY_GRACE, current_slot, trend
@@ -33,7 +34,9 @@ class Worker:
             self.store.decide(self.pending_slot, now, self.data_error or "entry window expired")
             self.pending_slot = None
         if slot and not self.store.has_slot(slot):
-            if now >= slot + ENTRY_GRACE:
+            if reason := halted("btc"):
+                self.store.decide(slot, now, reason)
+            elif now >= slot + ENTRY_GRACE:
                 self.store.decide(slot, now, "entry window missed")
             else:
                 self.pending_slot = slot
