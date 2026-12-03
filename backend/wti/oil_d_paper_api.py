@@ -27,16 +27,17 @@ def _path() -> Path:
     return oil_d_paper_store.paper_path(WTI.directory())
 
 
-def status(path: Path, now: float) -> dict:
-    data = oil_d_paper_store.report(path, now - 24 * 3600, now)
+def status(path: Path, now: float, *, label="Oil D", entry_cap=oil_d_paper_store.PAPER_ENTRY_CAP,
+           loss_cap=oil_d_paper_store.PAPER_LOSS_CAP) -> dict:
+    data = oil_d_paper_store.report(path, now - 24 * 3600, now, entry_cap=entry_cap, loss_cap=loss_cap)
     heartbeat = data.get("last_heartbeat")
     age = now - datetime.fromisoformat(heartbeat).timestamp() if heartbeat else None
     current = age is not None and -2 <= age < STATUS_MAX_AGE
     available = data["started_at"] is not None
     if heartbeat is None:
-        state, message = "waiting", "Waiting for the Oil D execution paper worker."
+        state, message = "waiting", f"Waiting for the {label} execution paper worker."
     elif not current:
-        state, message = "offline", "The Oil D execution paper worker has not checked in recently."
+        state, message = "offline", f"The {label} execution paper worker has not checked in recently."
     else:
         state = data.get("worker_state") or "waiting"
         message = data.get("worker_reason")
@@ -46,18 +47,19 @@ def status(path: Path, now: float) -> dict:
             **{key: str(value) for key, value in data.items() if isinstance(value, Decimal)}}
 
 
-def chart(path: Path, period: ChartTime, now: float) -> dict:
+def chart(path: Path, period: ChartTime, now: float, *, label="Oil D") -> dict:
+    waiting = {"available": False, "message": f"Waiting for the {label} execution paper journal."}
     if not path.is_file():
-        return {"available": False, "message": "Waiting for the Oil D execution paper journal."}
+        return waiting
     with readonly(path) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE name IN ('account','trades')")}
         if tables != {"account", "trades"}:
-            return {"available": False, "message": "Waiting for the Oil D execution paper journal."}
+            return waiting
         account = db.execute("SELECT started_at FROM account WHERE id=1").fetchone()
         if account is None or account["started_at"] > now:
-            return {"available": False, "message": "Waiting for the Oil D execution paper account to start."}
+            return {"available": False, "message": f"Waiting for the {label} execution paper account to start."}
         start = account["started_at"]
         rows = db.execute("""SELECT closed_at,json_extract(payload,'$.net_pnl') AS net
                              FROM trades WHERE state='closed' AND closed_at BETWEEN ? AND ?

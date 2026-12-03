@@ -51,6 +51,11 @@ class PaperPosts:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
                     health TEXT NOT NULL, payload TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
                 CREATE INDEX IF NOT EXISTS oil_paper_test_notices_guild ON oil_paper_test_notices(guild_id,id);
+                CREATE TABLE IF NOT EXISTS gold_paper_test_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS gold_paper_test_notices (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
+                    health TEXT NOT NULL, payload TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS gold_paper_test_notices_guild ON gold_paper_test_notices(guild_id,id);
                 CREATE TABLE IF NOT EXISTS gas_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS gas_info_cursors (guild_id INTEGER PRIMARY KEY, event_id INTEGER NOT NULL);
             """)
@@ -103,35 +108,44 @@ class PaperPosts:
             db.execute("INSERT OR REPLACE INTO paper_channels VALUES (?,?,?)", (guild_id, kind, channel_id))
             db.execute(f"INSERT OR IGNORE INTO {cursors} VALUES (?,?)", (guild_id, latest_event_id))
 
-    def observe_oil_paper_test(self, guild_id, channel_id, health, card, *, subscribe_after=None):
-        """Queue a snapshot on setup or heartbeat availability changes. Worker events record entry-gate changes."""
+    PAPER_EXECUTION_TABLES = {
+        "oil-paper-test": ("oil_paper_test_cursors", "oil_paper_test_notices"),
+        "gold-paper": ("gold_paper_test_cursors", "gold_paper_test_notices"),
+    }
+
+    def observe_paper_execution(self, kind, guild_id, channel_id, health, card, *, subscribe_after=None):
+        """Queue a snapshot on setup or heartbeat availability changes."""
+        cursors, notices = self.PAPER_EXECUTION_TABLES[kind]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if subscribe_after is not None:
-                db.execute("INSERT OR REPLACE INTO paper_channels VALUES (?,'oil-paper-test',?)", (guild_id, channel_id))
-                db.execute("INSERT OR IGNORE INTO oil_paper_test_cursors VALUES (?,?)", (guild_id, subscribe_after))
-                db.execute("DELETE FROM oil_paper_test_notices WHERE guild_id=? AND channel_id<>? AND delivered=0",
+                db.execute("INSERT OR REPLACE INTO paper_channels VALUES (?,?,?)", (guild_id, kind, channel_id))
+                db.execute(f"INSERT OR IGNORE INTO {cursors} VALUES (?,?)", (guild_id, subscribe_after))
+                db.execute(f"DELETE FROM {notices} WHERE guild_id=? AND channel_id<>? AND delivered=0",
                            (guild_id, channel_id))
             else:
-                last = db.execute("SELECT health FROM oil_paper_test_notices WHERE guild_id=? ORDER BY id DESC LIMIT 1",
+                last = db.execute(f"SELECT health FROM {notices} WHERE guild_id=? ORDER BY id DESC LIMIT 1",
                                   (guild_id,)).fetchone()
                 if last and last["health"] == health:
                     return
-            db.execute("INSERT INTO oil_paper_test_notices(guild_id,channel_id,health,payload) VALUES(?,?,?,?)",
+            db.execute(f"INSERT INTO {notices}(guild_id,channel_id,health,payload) VALUES(?,?,?,?)",
                        (guild_id, channel_id, health, json.dumps(card)))
 
-    def oil_paper_test_notices(self, guild_id, channel_id):
+    def paper_execution_notices(self, kind, guild_id, channel_id):
+        _, notices = self.PAPER_EXECUTION_TABLES[kind]
         with closing(self.connect()) as db:
             return [(r["id"], json.loads(r["payload"])) for r in db.execute(
-                "SELECT id,payload FROM oil_paper_test_notices WHERE guild_id=? AND channel_id=? AND delivered=0 ORDER BY id",
+                f"SELECT id,payload FROM {notices} WHERE guild_id=? AND channel_id=? AND delivered=0 ORDER BY id",
                 (guild_id, channel_id))]
 
-    def finish_oil_paper_test_notice(self, notice_id):
+    def finish_paper_execution_notice(self, kind, notice_id):
+        _, notices = self.PAPER_EXECUTION_TABLES[kind]
         with closing(self.connect()) as db, db:
-            db.execute("UPDATE oil_paper_test_notices SET delivered=1 WHERE id=?", (notice_id,))
+            db.execute(f"UPDATE {notices} SET delivered=1 WHERE id=?", (notice_id,))
 
     CURSOR_TABLES = ("updown_cursors", "gold_cursors", "oil_cursors", "oil_info_cursors", "gas_cursors",
-                     "gas_info_cursors", "oil_live_cursors", "gold_live_cursors", "oil_paper_test_cursors")
+                     "gas_info_cursors", "oil_live_cursors", "gold_live_cursors",
+                     "oil_paper_test_cursors", "gold_paper_test_cursors")
 
     def desk_routes(self, kind, table):
         """Routes for a desk with a separate delivery cursor.

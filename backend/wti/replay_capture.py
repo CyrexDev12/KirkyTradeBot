@@ -150,8 +150,9 @@ class Capture:
 class StreamBookSource:
     """Thread-safe view of the current socket. A confirmed halt survives reconnect."""
 
-    def __init__(self, clock=time.time):
+    def __init__(self, clock=time.time, *, market_key="wti-15m"):
         self._clock, self._lock = clock, Lock()
+        self._market_key = market_key
         self._window = None
         self._generation = 0
         self._connected = False
@@ -167,7 +168,7 @@ class StreamBookSource:
     def begin(self, window):
         with self._lock:
             current = ((window.slug, window.start, window.end)
-                       if window.key == "wti-15m" and window.end - window.start == 900 else None)
+                       if window.key == self._market_key and window.end - window.start == 900 else None)
             if current != self._window:
                 self._window = current
                 self._quotes = StreamQuotes(exchange_max_age=ENTRY_EXCHANGE_MAX_AGE)

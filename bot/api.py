@@ -74,12 +74,12 @@ class PredictionAPI:
         return response.json()
 
     async def oil_live(self, path, *, body=None, **params):
-        return await self._live("/api/wti/live" + path, body, **params)
+        return await self._operator_request("/api/wti/live" + path, body, **params)
 
     async def gold_live(self, path, *, body=None, **params):
-        return await self._live("/api/gold/live" + path, body, **params)
+        return await self._operator_request("/api/gold/live" + path, body, **params)
 
-    async def _live(self, url, body, **params):
+    async def _operator_request(self, url, body, **params):
         headers = self._operator_headers()
         if body is None:
             response = await self.client.get(url, params=params, headers=headers)
@@ -95,10 +95,10 @@ class PredictionAPI:
         return response.json()
 
     async def oil_paper_test(self, path, **params):
-        response = await self.client.get("/api/wti/paper-execution" + path,
-                                         headers=self._operator_headers(), params=params)
-        response.raise_for_status()
-        return response.json()
+        return await self._operator_request("/api/wti/paper-execution" + path, None, **params)
+
+    async def gold_paper_test(self, path, **params):
+        return await self._operator_request("/api/gold/paper-execution" + path, None, **params)
 
     async def paper_outbox(self, channels=None):
         params = [("channels", channel) for channel in (channels or [])]

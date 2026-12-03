@@ -251,6 +251,8 @@ class PaperExits:
         self._retry_at = state.get("retry_at", entry_at)
         stop_limit = state.get("stop_limit")
         self._stop_limit = _amount(stop_limit) if stop_limit is not None else None
+        model_limit = state.get("model_exit_limit")
+        self._model_exit_limit = _amount(model_limit) if model_limit is not None else None
 
     @property
     def unverified(self):
@@ -275,6 +277,7 @@ class PaperExits:
             "decision_at": self._decision_at,
             "action_at": self._action_at, "target_active_at": self._target_active_at, "retry_at": self._retry_at,
             "stop_limit": str(self._stop_limit) if self._stop_limit is not None else None,
+            **({"model_exit_limit": str(self._model_exit_limit)} if self._model_exit_limit is not None else {}),
         }
 
     def _observe(self, at, book, market_open):
@@ -316,7 +319,8 @@ class PaperExits:
             self.state, self._target_active_at, self._action_at = "target_working", self._action_at, None
             events.append(ExitEvent("target_working", at, quantity=self.remaining, limit=self.target))
         elif self.state == "target_cancelling":
-            self.state = "stop_waiting" if self.stop_at is not None else "awaiting_target"
+            triggered = self.stop_at is not None or self._model_exit_limit is not None
+            self.state = "stop_waiting" if triggered else "awaiting_target"
             self._action_at = self._target_active_at = None
             events.append(ExitEvent("target_cancelled", at, quantity=self.remaining, limit=self.target))
 
@@ -332,7 +336,8 @@ class PaperExits:
         self.settled_proceeds += proceeds
         self.remaining = ZERO
 
-    def advance(self, at, book: Book | None, *, market_open=True, official_yes_payout=None) -> tuple[ExitEvent, ...]:
+    def advance(self, at, book: Book | None, *, market_open=True, official_yes_payout=None,
+                model_exit_limit=None) -> tuple[ExitEvent, ...]:
         """Apply current market evidence and actions due by the current simulation time."""
         if not isfinite(at) or at < self._last_at:
             raise ValueError("Paper exit time went backwards")
@@ -358,7 +363,8 @@ class PaperExits:
             self.state, self._action_at = "stop_waiting", None
             if match.outcome in ("unverified", "expired"):
                 self.coverage_reason = self.coverage_reason or match.reason
-            self._apply(at, match, "stop_ioc", events)
+            ioc_kind = "model_exit_ioc" if self._model_exit_limit is not None else "stop_ioc"
+            self._apply(at, match, ioc_kind, events, limit=self._stop_limit, record_unfilled=True)
         if at >= self.cutoff:
             if self.remaining and self.state not in ("target_cancelling", "stop_pending"):
                 self.state = "awaiting_settlement"
@@ -375,12 +381,25 @@ class PaperExits:
         best_bid = self.execution._best_bid(self.side)
         if may_decide and self.stop_at is None and best_bid is not None and best_bid <= self.stop:
             self.stop_at = at
+            self._model_exit_limit = None
             events.append(ExitEvent("stop_triggered", at, quantity=self.remaining, limit=self.stop))
             self._cancel_target(at, events)
             if self.state == "awaiting_target":
                 self.state = "stop_waiting"
             if self.cancel_latency == 0:
                 self._activate_or_cancel(at, events)
+
+        if (may_decide and self.stop_at is None and self._model_exit_limit is None
+                and model_exit_limit is not None and best_bid is not None and best_bid < self.target):
+            limit = _amount(model_exit_limit)
+            if self.tick <= limit <= best_bid and limit == _aligned(limit, self.tick):
+                self._model_exit_limit = limit
+                events.append(ExitEvent("model_exit_triggered", at, quantity=self.remaining, limit=limit))
+                self._cancel_target(at, events)
+                if self.state == "awaiting_target":
+                    self.state = "stop_waiting"
+                if self.cancel_latency == 0:
+                    self._activate_or_cancel(at, events)
 
         if may_decide and self.state == "awaiting_target" and at + EXIT_SEND_BUFFER < self.cutoff:
             self.state, self._action_at = "target_pending", at + self.target_latency
@@ -397,10 +416,12 @@ class PaperExits:
             self._apply(at, match, "target_fill", events)
 
         if (may_decide and self.state == "stop_waiting" and best_bid is not None and at >= self._retry_at
+                and (self._model_exit_limit is None or best_bid >= self._model_exit_limit)
                 and at + max(EXIT_SEND_BUFFER, self.stop_latency) < self.cutoff):
-            self._stop_limit = max(self.tick, _aligned(best_bid - 2 * self.tick, self.tick))
+            self._stop_limit = self._model_exit_limit or max(self.tick, _aligned(best_bid - 2 * self.tick, self.tick))
             self.state, self._action_at, self._retry_at = "stop_pending", at + self.stop_latency, at + STOP_RETRY_SECONDS
-            events.append(ExitEvent("stop_submitted", at, quantity=self.remaining, limit=self._stop_limit))
+            event_kind = "model_exit_submitted" if self._model_exit_limit is not None else "stop_submitted"
+            events.append(ExitEvent(event_kind, at, quantity=self.remaining, limit=self._stop_limit))
             if self.stop_latency == 0:
                 events.extend(self.advance(at, book, market_open=market_open))
         return tuple(events)

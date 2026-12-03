@@ -144,7 +144,7 @@ for service in backend bot parlay-worker; do
         imports='import bot.discord_bot; import bot.paper; import bot.player_stats; from matplotlib.backends.backend_agg import FigureCanvasAgg; from matplotlib.figure import Figure; FigureCanvasAgg(Figure()).draw()'
     elif [[ "$service" == backend ]]; then
         # Build the desks with their production defaults using only disposable storage.
-        imports='import backend.app; import backend.crypto.worker; import backend.updown.worker; import backend.gold.live_worker; import backend.natgas.worker; import backend.wti.replay; import backend.wti.replay_capture; import backend.wti.live_worker; import backend.wti.oil_d_shadow_exits; import backend.wti.oil_d_paper; import backend.wti.paper_execution_replay; from backend.wti.worker import Desk; from backend.wti.commodity import NATGAS; Desk(None); Desk(None, commodity=NATGAS)'
+        imports='import backend.app; import backend.crypto.worker; import backend.updown.worker; import backend.gold.live_worker; import backend.gold.paper_feed; import backend.natgas.worker; import backend.wti.replay; import backend.wti.replay_capture; import backend.wti.live_worker; import backend.wti.oil_d_shadow_exits; import backend.wti.oil_d_paper; import backend.wti.paper_execution_replay; from backend.wti.worker import Desk; from backend.wti.commodity import NATGAS; Desk(None); Desk(None, commodity=NATGAS)'
     else
         imports='import backend.trading.parlay_worker'
     fi
@@ -302,6 +302,32 @@ curl -fsS http://127.0.0.1:8000/api/paper/parlay > /dev/null
 curl -fsS http://127.0.0.1:8000/healthz
 "${compose[@]}" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 90 wti-live-worker
 "${compose[@]}" up -d --no-build --no-deps --force-recreate --wait --wait-timeout 90 gold-live-worker
+"${compose[@]}" exec -T bot python -c 'import asyncio; from decimal import Decimal; from bot.api import PredictionAPI
+async def check():
+    api = PredictionAPI("http://backend:8000")
+    try:
+        gold = await api.gold_live("/status")
+        assert gold["last_heartbeat"] and gold["state"] != "offline"
+        for _ in range(30):
+            paper = await api.gold_paper_test("/status")
+            if paper["health_current"]:
+                break
+            await asyncio.sleep(1)
+        else:
+            raise SystemExit("Gold execution paper worker did not report a current heartbeat.")
+        assert paper["mode"] == "PAPER_ONLY" and paper["available"]
+        assert Decimal(paper["starting_budget"]) == 100
+        assert Decimal(paper["entry_cap"]) == 1 and Decimal(paper["loss_cap"]) == 2
+        events = await api.gold_paper_test("/events", after=0, limit=1)
+        assert isinstance(events["events"], list) and isinstance(events["latest_id"], int)
+        chart = await api.gold_paper_test("/chart", time="24h")
+        assert chart["mode"] == "PAPER_ONLY" and chart["available"]
+        history = await api.gold_paper_test("/history", limit=10)
+        assert history["mode"] == "PAPER_ONLY" and history["available"] and isinstance(history["trades"], list)
+        print("Verified Gold paper heartbeat, account limits, events, chart, and history.")
+    finally:
+        await api.close()
+asyncio.run(check())'
 "${compose[@]}" ps
 printf '\nUpdate complete. Backup: %s\n' "$backup"
 echo 'In Discord, try /player-stats and /pygraph, and use /paper-channels set to choose the player picks channel.'

@@ -3,7 +3,8 @@ from decimal import Decimal
 import asyncio
 import time
 
-from backend.gold.live_worker import GoldInputs, GoldPilot, GoldSignals, resume_gold, run
+from backend.gold.live_worker import GoldPilot, resume_gold, run
+from backend.gold.market_data import GoldInputs, GoldSignals
 from backend.updown.strategy import Book, Window
 from backend.wti.live_store import LiveStore, live_path
 from backend.wti.live_worker import live_pilot_in_use
@@ -26,6 +27,30 @@ def test_gold_signal_uses_its_own_fresh_book_and_reference():
     assert signal.evaluate(window, replace(reference, coinbase=110.)).intent is None
     signal.snapshot = lambda _: (replace(book, exchange_at=NOW - 6), False)
     assert signal.evaluate(window, reference).intent is None
+
+
+def test_gold_stream_accepts_only_gold_frames_and_honors_reconnect():
+    window = Window("gold", "gold-market", START, START + 900, 100., "MARKET_STATUS_OPEN", .095,
+                    rule="point", minimum_quantity="0.1", price_tick="0.01")
+    source = StreamBookSource(clock=lambda: NOW, market_key="gold-15m")
+    generation = source.begin(window)
+    source.set_connected(generation, True)
+    payload = {"yes_bids": [[.50, 5.]], "yes_offers": [[.51, 4.]], "at": NOW, "exchange_at": NOW - 1}
+    source.observe(generation, ("wrong-slug", NOW, "stream", "book", payload))
+    assert source.snapshot(window.slug)[0] is None
+    source.observe(generation, (window.slug, NOW, "stream", "book", payload))
+    assert source.snapshot(window.slug)[0].side_asks("UP")[0][0] == .51
+    source.set_connected(generation, False)
+    assert source.snapshot(window.slug)[0] is None
+
+
+def test_gold_model_early_exit_retains_chief_fee_adjusted_threshold():
+    window = Window("gold", "gold-market", START, START + 900, 100., "MARKET_STATUS_OPEN", .095,
+                    rule="point", minimum_quantity="0.1", price_tick="0.01")
+    inputs = GoldInputs(NOW - 1, 100., .0001, None, NOW - 1)
+    book = Book(((.56, 10), (.54, 10), (.53, 10)), ((.57, 10),), NOW - 1, NOW - 1)
+    assert GoldSignals.model_exit_limit(window, inputs, book, "UP", .095, NOW) == Decimal("0.54")
+    assert GoldSignals.model_exit_limit(window, inputs, book, "UP", .095, NOW + 30) is None
 
 
 def test_gold_live_starts_paused_even_with_the_enable_flag(monkeypatch, tmp_path):

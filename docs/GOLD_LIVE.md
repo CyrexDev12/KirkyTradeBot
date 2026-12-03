@@ -28,3 +28,11 @@ docker compose exec -T gold-live-worker python -m backend.gold.live_worker --beg
 The worker checks exchange buying power, positions, and working orders before recording the starting allocation. That step leaves entries paused. When the VM operator is ready to arm the funded pilot, use `docker compose exec -T gold-live-worker python -m backend.gold.live_worker --resume-operator-pause`. Use `/gold-live status` to verify the new state.
 
 Entries require a fresh Gold WebSocket book and current settlement-index inputs with a PAXG cross-check. Entry scans use the WebSocket book without a second REST order-book polling loop. The worker can make budgeted requests for reference prices, market verification, exposure management, and official settlement.
+
+## Gold execution paper account
+
+Use `/gold-paper channel destination:#gold-paper` to route simulated orders, fills, skips, and activity summaries to a separate channel. `/gold-paper status`, `/gold-paper chart`, and `/gold-paper history` show the $100 simulated account and its last 10 filled entries. `/gold-account` and `/gold-results` still read the historical Chief Gold desk.
+
+The paper worker uses the same 15-minute Gold point-settlement model as the live pilot. Both retain the former Chief desk's PAXG cross-check, after-fee entry filter, price band, take-profit and stop-loss brackets, and fair-value early exit. The execution test uses live-pilot limits of $1 per entry, a $2 loss threshold, and one active order or position. The old desk covered several horizons and sized positions as a fraction of its balance.
+
+Gold paper uses the market-data access already available inside the WTI worker. It checks a fresh Gold book after the signal is ready, keeps the original limit, models a 150 ms order transit, matches displayed depth in venue lot sizes, and waits for official payouts. Fills and fees are simulated. The paper account accepts new entries while Gold real entries are paused. Its journal is stored at `/data/gold/paper-execution/paper.sqlite3`.

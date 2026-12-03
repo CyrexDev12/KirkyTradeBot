@@ -151,7 +151,11 @@ elif args[0] == 'compose':
         if 'raise SystemExit(not uncertainty_profiles_current())' in options[-1]:
             sys.exit(1 if failure in ('profiles', 'missing-profiles') else 0)
         if 'backend.trading.cli' in options and failure == 'profiles': sys.exit(21)
-        if 'bot' in options:
+        if 'bot' in options and 'api.gold_paper_test(' in options[-1]:
+            for endpoint in ('"/status"', '"/events", after=0, limit=1', '"/chart", time="24h"', '"/history", limit=10'):
+                assert f'api.gold_paper_test({endpoint})' in options[-1], 'Verify Gold execution paper endpoints'
+            assert 'paper["health_current"]' in options[-1], 'Verify a current Gold paper heartbeat'
+        elif 'bot' in options:
             assert 'api.paper_outbox(channels=["parlay"])' in options[-1], 'Verify the authenticated parlay outbox'
             assert 'api.oil_live("/chart", time="24h")' in options[-1], 'Deployment must verify the live chart endpoint'
             for endpoint in ('"/status"', '"/events", after=0, limit=1', '"/chart", time="24h"'):
@@ -250,6 +254,9 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
         assert all(not {'paper-worker', 'crypto-worker', 'updown-worker', 'gold-worker'} & set(call)
                    for call in activations)
         assert any('gold-live-worker' in call and '--wait' in call for call in activations)
+        check = next(i for i, call in enumerate(calls) if 'api.gold_paper_test(' in call[-1])
+        assert all(calls.index(call) < check for call in activations
+                   if {'wti-live-worker', 'gold-live-worker'} & set(call))
         assert any('/api/players/projection' in call[-1] and '/api/graphs/team-points' in call[-1]
                    for call in calls if call[0] == 'compose' and 'exec' in call)
         assert 'Update complete.' in result.stdout
@@ -272,6 +279,7 @@ def test_vm_update_preserves_secrets_and_recovers_on_failure(tmp_path, failure):
     if failure != 'build':
         import_commands = [call[-1] for call in calls if call[0] == 'run' and '--entrypoint' in call]
         assert any('backend.updown.worker' in code and 'backend.gold.live_worker' in code
+                   and 'backend.gold.paper_feed' in code
                    and 'backend.wti.worker' in code and 'backend.natgas.worker' in code
                    for code in import_commands)
         if failure != 'imports':

@@ -55,9 +55,12 @@ def _trade(row):
 
 
 class PaperAccount:
-    def __init__(self, path, now, *, live_journal=None):
+    def __init__(self, path, now, *, live_journal=None, entry_cap=PAPER_ENTRY_CAP, loss_cap=PAPER_LOSS_CAP):
         self.path = Path(path)
         self.live_journal = Path(live_journal) if live_journal is not None else None
+        self.entry_cap, self.loss_cap = (Decimal(str(value)) for value in (entry_cap, loss_cap))
+        if any(not value.is_finite() or value <= ZERO for value in (self.entry_cap, self.loss_cap)):
+            raise ValueError("Paper execution risk caps must be finite and positive.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db, db:
             db.executescript("""
@@ -203,7 +206,7 @@ class PaperAccount:
             if previous is not None and previous["heartbeat_at"] > now:
                 return
             active = db.execute("SELECT state FROM trades WHERE state IN ('sent','open','settling')").fetchone()
-            if self._realized(db) <= -PAPER_LOSS_CAP:
+            if self._realized(db) <= -self.loss_cap:
                 allowed, reason = False, "loss_cap_reached"
             state = ("error" if error else active[0] if active else "loss_limit" if reason == "loss_cap_reached"
                      else "waiting" if allowed else "standby")
@@ -277,7 +280,7 @@ class PaperAccount:
                 return False
             with self._write(timeout=.15) as db:
                 realized = self._realized(db)
-                cap = min(PAPER_ENTRY_CAP, STARTING_BUDGET + realized, PAPER_LOSS_CAP + min(realized, ZERO))
+                cap = min(self.entry_cap, STARTING_BUDGET + realized, self.loss_cap + min(realized, ZERO))
                 reserve = Decimal(str(payload["reserved_amount"]))
                 if not reserve.is_finite() or not ZERO < reserve <= cap or not now < window.end:
                     return False
@@ -444,9 +447,9 @@ def history(path, now, limit=10):
         return {"available": True, "trades": _filled_history(db, account[0], now, limit)}
 
 
-def report(path, since, now, *, detail=False):
-    result = {"started_at": None, "starting_budget": STARTING_BUDGET, "entry_cap": PAPER_ENTRY_CAP,
-              "loss_cap": PAPER_LOSS_CAP,
+def report(path, since, now, *, detail=False, entry_cap=PAPER_ENTRY_CAP, loss_cap=PAPER_LOSS_CAP):
+    result = {"started_at": None, "starting_budget": STARTING_BUDGET, "entry_cap": entry_cap,
+              "loss_cap": loss_cap,
               "realized_pnl": ZERO, "balance": STARTING_BUDGET, "period_net": ZERO, "buying_power": STARTING_BUDGET,
               "loss_guard": False, "active": None, "states": {}, "entry_outcomes": {}, "skip_reasons": {},
               "pnl_with_coverage_gap": ZERO, "closed_with_coverage_gap": 0, "closed_in_period": 0,
@@ -494,7 +497,7 @@ def report(path, since, now, *, detail=False):
     net = lambda row: Decimal(row["payload"]["net_pnl"])
     gapped = [row for row in closes if row["payload"].get("coverage")]
     result.update(started_at=account["started_at"], realized_pnl=realized, balance=balance,
-                  buying_power=balance - reserved, loss_guard=realized <= -PAPER_LOSS_CAP,
+                  buying_power=balance - reserved, loss_guard=realized <= -loss_cap,
                   states=dict(Counter(row["state"] for row in rows)),
                   entry_outcomes=dict(Counter((row["payload"].get("entry") or {}).get("outcome", row["state"])
                                               for row in rows)), skip_reasons=skips,

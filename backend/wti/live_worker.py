@@ -882,6 +882,11 @@ class Pilot:
             trigger = "stop_loss"
             self.store.set_trade(trade["id"], self.clock(), {"exit_reason": trigger})
         now = self.clock()
+        if trigger is None and best_bid is not None and best_bid < target:
+            model_limit = self.model_exit_limit(trade, entry, book, now)
+            if model_limit is not None:
+                trigger, discretionary_limit = "model_exit", str(model_limit)
+                self.store.set_trade(trade["id"], now, {"exit_reason": trigger, "exit_limit": discretionary_limit})
         if trigger is None and entry["request"].get("signal_source") != "stream":
             for _, _, _, _, intent in reversed(signals(self.tape, now - SIGNAL_TTL, now, "sell", slug)):
                 if (intent.get("side") == side and intent.get("exit_kind") in ("take_profit", "pre_news")
@@ -930,6 +935,9 @@ class Pilot:
             self.store.update_order(order["id"], "ORDER_STATE_CANCELED", self.clock(),
                                     payload={"reason": "The exit quote expired before submission."})
 
+    def model_exit_limit(self, trade, entry, book, now):
+        return None
+
     def close(self, trade, entry, exits, payout, reason):
         orders = [entry, *exits]
         fees_exact = all(not self.filled(o) or o["payload"].get("fees") is not None for o in orders)
@@ -956,6 +964,7 @@ async def serve():
 
 
 async def run(directory, store):
+    from ..gold.paper_feed import run_gold_paper_feed
     from .oil_d_paper import run_oil_d_paper
     from .oil_d_shadow import run_oil_d_shadow
     from .replay_capture import StreamBookSource, run_shadow_stream
@@ -1001,6 +1010,8 @@ async def run(directory, store):
         if paper_enabled:
             tasks.append(asyncio.create_task(run_oil_d_paper(directory, stop, stream.snapshot, live_journal=store.path,
                                                            book_updates=stream)))
+        tasks.append(asyncio.create_task(run_gold_paper_feed(credentials=(key, secret) if key and secret else None,
+                                                            stop=stop)))
         if pilot and enable:
             tasks.append(asyncio.create_task(prepare_entry_contracts(pilot, stop)))
         if budget is not None:

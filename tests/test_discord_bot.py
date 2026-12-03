@@ -188,7 +188,7 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
                                  "gold-account","gold-results","gold-stats","gold-picks","chiefkirkey","oil","oil-live",
                                  "oilpaperlivetest","oilpaperlivetestchannel","oillivepapertradehistory",
                                  "oillivepapertradehistroy","oillivetradehistory","gas","player-stats","pygraph",
-                                 "sendtocuckchair","gold-live"}
+                                 "sendtocuckchair","gold-live","gold-paper"}
         assert bot.intents.value == 1
         for command in commands.values():
             command.to_dict(bot.tree)
@@ -203,7 +203,7 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
         interaction = SimpleNamespace(response=AsyncMock())
         await commands["help"].callback(interaction)
         help_text = interaction.response.send_message.await_args.args[0]
-        assert all(command in help_text for command in ("/parlay", "/weeklymatchup", "/gold-live", "/gold-results"))
+        assert all(command in help_text for command in ("/parlay", "/weeklymatchup", "/gold-live", "/gold-paper", "/gold-results"))
         assert "/paper-channels set gold" not in help_text
         assert all(command not in help_text for command in ("/performance", "/crypto-trades", "/updown-trades"))
         live = commands["oil-live"]
@@ -211,10 +211,13 @@ def test_buttons_embeds_and_runtime_admin_permissions(payload,tmp_path):
         gold_live = commands["gold-live"]
         assert gold_live.guild_only and gold_live.default_permissions.administrator
         assert {c.name for c in gold_live.commands} == {"channel", "status", "chart", "off", "history"}
+        gold_paper = commands["gold-paper"]
+        assert gold_paper.guild_only and gold_paper.default_permissions.administrator
+        assert {c.name for c in gold_paper.commands} == {"channel", "status", "chart", "history"}
         paper_test = commands["oilpaperlivetest"]
         assert {c.name for c in paper_test.commands} == {"graph", "status"}
         assert commands["oilpaperlivetestchannel"].parameters[0].name == "channel"
-        for command in [*live.commands, *gold_live.commands, *paper_test.commands,
+        for command in [*live.commands, *gold_live.commands, *gold_paper.commands, *paper_test.commands,
                         commands["oilpaperlivetestchannel"]]:
             check_live_user = command.checks[0]
             with pytest.raises(discord.app_commands.CheckFailure):

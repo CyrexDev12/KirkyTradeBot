@@ -1,5 +1,6 @@
 """Discord monitoring for the separate Oil D execution paper account."""
 import asyncio
+from functools import partial
 import logging
 from typing import Literal
 
@@ -14,7 +15,9 @@ from .paper import _money, channel_issue, publication_embed
 logger = logging.getLogger(__name__)
 ROUTE = "oil-paper-test"
 CURSORS = "oil_paper_test_cursors"
+DESK = "Oil D paper test"
 FOOTER = "PAPER ONLY · Oil D execution test · Simulated orders and fills"
+ELIGIBLE = "Eligible while live entries are paused"
 EVENT_TITLES = {
     "entry_gate": "Entry eligibility changed", "status": "Worker status changed",
     "activity_update": "Activity update",
@@ -35,14 +38,14 @@ def _account_fields(data):
             ("realized_pnl", "Account realized P&L")) if data.get(key) is not None]
 
 
-def _entries(data):
-    return "Eligible while live entries are paused" if data["entries_allowed"] else "On hold"
+def _entries(data, eligible):
+    return eligible if data["entries_allowed"] else "On hold"
 
 
-def status_card(data, channel_id):
+def status_card(data, channel_id, *, desk=DESK, footer=FOOTER, eligible=ELIGIBLE):
     fields = []
     if data.get("entries_allowed") is not None:
-        fields.append(("New paper entries", _entries(data)))
+        fields.append(("New paper entries", _entries(data, eligible)))
     if data.get("state"):
         fields.append(("Worker", _label(data["state"]).capitalize()))
     if data.get("last_heartbeat"):
@@ -64,11 +67,11 @@ def status_card(data, channel_id):
         fields.append(("Active order or position", " · ".join(filter(None, details))))
     if channel_id:
         fields.append(("Paper updates", f"<#{channel_id}>"))
-    return {"title": "Oil D paper test · Account status", "footer": FOOTER, "fields": fields,
+    return {"title": f"{desk} · Account status", "footer": footer, "fields": fields,
             "description": _label(data.get("message") or data.get("worker_reason") or "")}
 
 
-def event_card(event):
+def event_card(event, *, desk=DESK, footer=FOOTER, eligible=ELIGIBLE):
     kind = event["kind"]
     fields = []
     if event.get("at"):
@@ -90,7 +93,7 @@ def event_card(event):
     if kind in ("exit_filled", "exit_unfilled") and event.get("exit_kind"):
         fields.append(("Exit order", _label(event["exit_kind"])))
     if event.get("entries_allowed") is not None:
-        fields.append(("New paper entries", _entries(event)))
+        fields.append(("New paper entries", _entries(event, eligible)))
     for key, label in (("limit_price", "Order limit"), ("price", "Fill price per contract")):
         if key == "limit_price" and kind == "trade_closed":
             continue
@@ -105,8 +108,8 @@ def event_card(event):
     title = EVENT_TITLES.get(kind, _label(kind).capitalize())
     if kind == "state_changed" and event.get("exit_kind"):
         title = _label(event["exit_kind"]).capitalize()
-    return {"title": f"Oil D paper test · {title}",
-            "description": _label(event.get("reason") or event.get("message") or ""), "footer": FOOTER,
+    return {"title": f"{desk} · {title}",
+            "description": _label(event.get("reason") or event.get("message") or ""), "footer": footer,
             "fields": fields}
 
 
@@ -116,46 +119,71 @@ def _availability(data):
     return "offline" if data.get("state") == "offline" else "online"
 
 
-class OilPaperTestPublisher:
-    def __init__(self, api, posts, publisher, guild_id):
-        self.api, self.posts, self.publisher, self.guild_id = api, posts, publisher, guild_id
+class PaperExecutionPublisher:
+    def __init__(self, load, posts, publisher, guild_id, *, route, cursors, desk, footer, eligible):
+        self.load, self.posts, self.publisher, self.guild_id = load, posts, publisher, guild_id
+        self.route, self.cursors, self.desk = route, cursors, desk
+        self.status_card = partial(status_card, desk=desk, footer=footer, eligible=eligible)
+        self.event_card = partial(event_card, desk=desk, footer=footer, eligible=eligible)
         self.lock = asyncio.Lock()
 
     async def _notices(self, route):
-        for notice_id, card in self.posts.oil_paper_test_notices(self.guild_id, route["channel_id"]):
-            await self.publisher.deliver(route, {"publication_id": f"{ROUTE}:status:{notice_id}", "revision": 1,
+        for notice_id, card in self.posts.paper_execution_notices(self.route, self.guild_id, route["channel_id"]):
+            await self.publisher.deliver(route, {"publication_id": f"{self.route}:status:{notice_id}", "revision": 1,
                                                  "payload": card})
-            self.posts.finish_oil_paper_test_notice(notice_id)
+            self.posts.finish_paper_execution_notice(self.route, notice_id)
 
     async def configure(self, channel_id):
         async with self.lock:
-            data = await self.api.oil_paper_test("/status")
-            self.posts.observe_oil_paper_test(self.guild_id, channel_id, _availability(data),
-                                              status_card(data, channel_id), subscribe_after=data["latest_id"])
+            data = await self.load("/status")
+            self.posts.observe_paper_execution(self.route, self.guild_id, channel_id, _availability(data),
+                                               self.status_card(data, channel_id), subscribe_after=data["latest_id"])
             try:
                 await self._notices({"guild_id": self.guild_id, "channel_id": channel_id})
             except Exception as exc:
-                logger.warning("Oil D paper test initial status delivery failed (%s)", type(exc).__name__)
+                logger.warning("%s initial status delivery failed (%s)", self.desk, type(exc).__name__)
                 return False
             return True
 
     async def tick(self):
         async with self.lock:
-            route = next((r for r in self.posts.desk_routes(ROUTE, CURSORS) if r["guild_id"] == self.guild_id), None)
+            route = next((r for r in self.posts.desk_routes(self.route, self.cursors) if r["guild_id"] == self.guild_id), None)
             if not route or route["event_id"] is None:
                 return
             await self._notices(route)
-            feed = await self.api.oil_paper_test("/events", after=route["event_id"], limit=25)
+            feed = await self.load("/events", after=route["event_id"], limit=25)
             for event in feed["events"]:
-                await self.publisher.deliver(route, {"publication_id": f"{ROUTE}:{event['id']}",
-                                                     "revision": 1, "payload": event_card(event)})
-                self.posts.advance_desk(CURSORS, self.guild_id, event["id"])
+                await self.publisher.deliver(route, {"publication_id": f"{self.route}:{event['id']}",
+                                                     "revision": 1, "payload": self.event_card(event)})
+                self.posts.advance_desk(self.cursors, self.guild_id, event["id"])
             # The journal records the gate and normal worker transitions. A worker that stops
             # heartbeating cannot record its own outage, so publish those availability changes here.
-            data = await self.api.oil_paper_test("/status")
-            self.posts.observe_oil_paper_test(self.guild_id, route["channel_id"], _availability(data),
-                                              status_card(data, route["channel_id"]))
+            data = await self.load("/status")
+            self.posts.observe_paper_execution(self.route, self.guild_id, route["channel_id"], _availability(data),
+                                               self.status_card(data, route["channel_id"]))
             await self._notices(route)
+
+
+class OilPaperTestPublisher(PaperExecutionPublisher):
+    def __init__(self, api, posts, publisher, guild_id):
+        super().__init__(lambda *args, **kwargs: api.oil_paper_test(*args, **kwargs), posts, publisher, guild_id,
+                         route=ROUTE, cursors=CURSORS, desk=DESK, footer=FOOTER, eligible=ELIGIBLE)
+
+
+async def send_paper_chart(interaction, load, time, *, title, filename):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    data = await load("/chart", time=time)
+    if not data["available"]:
+        await interaction.followup.send(data["message"], ephemeral=True)
+        return
+    png = await asyncio.to_thread(oil_live_graph, data, title=title)
+    note = (f"**{title}**\nStarting budget {_money(data['starting_budget'])} · "
+            f"Realized balance {_money(data['balance'])} · Account P&L {_money(data['pilot_pnl'])}\n"
+            f"This range ({time}) · {_money(data['range_pnl'])} realized across {data['closed_in_range']} closes.")
+    if data["open_trade"]:
+        note += "\nAn active paper order or position is awaiting its final result."
+    await interaction.followup.send(content=note, file=discord.File(png, filename=filename),
+                                    ephemeral=True)
 
 
 def register_oil_paper_test_commands(bot):
@@ -206,18 +234,7 @@ def register_oil_paper_test_commands(bot):
     @app_commands.check(admin)
     async def graph(interaction: discord.Interaction,
                     time: Literal["1h", "6h", "12h", "24h", "7d", "30d", "all"] = "24h"):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        data = await bot.api.oil_paper_test("/chart", time=time)
-        if not data["available"]:
-            await interaction.followup.send(data["message"], ephemeral=True)
-            return
-        png = await asyncio.to_thread(oil_live_graph, data, title="PAPER ONLY · Oil D execution test")
-        note = (f"**PAPER ONLY · Oil D execution test**\nStarting budget {_money(data['starting_budget'])} · "
-                f"Realized balance {_money(data['balance'])} · Account P&L {_money(data['pilot_pnl'])}\n"
-                f"This range ({time}) · {_money(data['range_pnl'])} realized across {data['closed_in_range']} closes.")
-        if data["open_trade"]:
-            note += "\nAn active paper order or position is awaiting its final result."
-        await interaction.followup.send(content=note, file=discord.File(png, filename="oil-paper-test.png"),
-                                        ephemeral=True)
+        await send_paper_chart(interaction, bot.api.oil_paper_test, time,
+                               title="PAPER ONLY · Oil D execution test", filename="oil-paper-test.png")
 
     bot.tree.add_command(group)
