@@ -152,7 +152,8 @@ class Desk:
             if model_id not in MODEL_INFO:
                 raise ValueError(f"Unknown {commodity.name} model {model_id!r}; choose from {', '.join(MODEL_INFO)}")
             store = Store(self.directory / "models" / model_id / "paper.sqlite3")
-            self.workers[model_id] = Worker(store, self.feed, self.settings, clock=clock,
+            self.workers[model_id] = Worker(store, self.feed, commodity.model_settings(model_id, self.settings),
+                                            clock=clock,
                                             fair_fn=self.modelset.fair_fn(model_id), gate=self.rules.gate,
                                             pre_exit=self.rules.pre_exit,
                                             on_intent=partial(capture.intent, model_id) if capture else None,

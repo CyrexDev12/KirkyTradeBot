@@ -14,7 +14,11 @@ import time
 from ..updown.depth import available_depth, spend_depth
 from ..updown.strategy import Book, Settings, Window, match_entry, match_exit
 from .commodity import WTI
-from .models import MODEL_INFO
+from .models import CUCK, MODEL_INFO
+
+# The replay runs every model under the desk's shared settings; the cuck rule has its own (hourly, late,
+# large edge), so it is backtested separately (scripts/cuck_backtest.py) rather than here.
+REPLAY_MODELS = tuple(m for m in MODEL_INFO if m != CUCK)
 from .tape import tape_path
 
 
@@ -187,7 +191,7 @@ class ModelResult:
 
 
 def compare(path: Path, since: float, as_of: float, source: str = "auto"):
-    totals = {(model, s.name): ModelResult(Fills(), Fills()) for model in MODEL_INFO for s in SCENARIOS}
+    totals = {(model, s.name): ModelResult(Fills(), Fills()) for model in REPLAY_MODELS for s in SCENARIOS}
     markets = trade_updates = book_updates = 0
     requested = source
     if path.is_file():
@@ -208,7 +212,7 @@ def compare(path: Path, since: float, as_of: float, source: str = "auto"):
                 window = Window(**json.loads(raw_window))
                 if settled_at is None or settled_at > as_of:
                     payout = None
-                intents = {model: [] for model in MODEL_INFO}
+                intents = {model: [] for model in REPLAY_MODELS}
                 for at, payload in db.execute("""SELECT at,payload FROM tape WHERE slug=? AND source='intent'
                                                 AND at<=? ORDER BY at,id""", (slug, as_of)):
                     data = json.loads(payload)
@@ -237,7 +241,7 @@ def compare(path: Path, since: float, as_of: float, source: str = "auto"):
             "public_trades_recorded": trade_updates,
             "scenarios": [{"name": s.name, "added_seconds": s.added_seconds, "depth": s.depth} for s in SCENARIOS],
             "models": {model: {"name": MODEL_INFO[model][0], "scenarios": {
-                s.name: totals[model, s.name].as_report() for s in SCENARIOS}} for model in MODEL_INFO}}
+                s.name: totals[model, s.name].as_report() for s in SCENARIOS}} for model in REPLAY_MODELS}}
 
 
 def report_text(report):

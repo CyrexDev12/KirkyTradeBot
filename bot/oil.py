@@ -17,7 +17,7 @@ from .updown import Desk, SIDE, _cents, _time, trade_row, updown_account_card, u
 
 logger = logging.getLogger(__name__)
 MODEL_CHOICES = [("A", "A · Random walk"), ("B", "B · Fast volatility"), ("C", "C · Trend follower"),
-                 ("D", "D · Market blend"), ("E", "E · News-aware")]
+                 ("D", "D · Market blend"), ("E", "E · News-aware"), ("CUCK", "Cuck rule · hourly, late, big edge")]
 IMPACT = {"high": "🔴", "medium": "🟠", "low": "⚪"}
 
 
@@ -134,7 +134,7 @@ def OilPublisher(api, posts, publisher):  # noqa: N802 - kept for the oil desk's
 
 def register_energy_commands(bot, desk: EnergyDesk):
     d = desk
-    group = app_commands.Group(name=d.group, description=f"{d.commodity} Up/Down paper desk: five competing models",
+    group = app_commands.Group(name=d.group, description=f"{d.commodity} Up/Down paper desk: competing models",
                                guild_only=True)
     choices = [app_commands.Choice(name=label, value=value) for value, label in MODEL_CHOICES]
 

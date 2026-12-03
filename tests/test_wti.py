@@ -136,7 +136,7 @@ def test_models_agree_on_symmetry_and_differ_where_designed():
     assert point_probability(83.0, 83.0, 0, SIGMA) == 1.0
     with pytest.raises(ValueError):
         ewma_sigma(c[:5])
-    assert set(MODEL_INFO) == set("ABCDE")
+    assert set(MODEL_INFO) == set("ABCDE") | {"CUCK"}
 
 
 # ---- shared rules: when to stay out and when to get out ----------------------------------
@@ -381,8 +381,9 @@ def test_api_leaderboard_info_and_model_routes(tmp_path, monkeypatch):
     app.include_router(api.router)
     client = TestClient(app)
     board = client.get("/api/wti/models").json()
-    assert [m["model"] for m in board["models"]] and board["lead_model"] == "E"
-    assert {m["model"] for m in board["models"]} == set("ABCDE") and all(m["balance"] == 100 for m in board["models"])
+    assert [m["model"] for m in board["models"]] and board["lead_model"] == "CUCK"
+    assert {m["model"] for m in board["models"]} == set("ABCDE") | {"CUCK"}
+    assert all(m["balance"] == 100 for m in board["models"])
     info = client.get("/api/wti/info").json()
     assert info["front_month"]["contract"] and isinstance(info["upcoming"], list)
     assert client.get("/api/wti/info/events").json() == {"events": [], "latest_id": 0}
@@ -462,7 +463,8 @@ def test_chief_tracks_each_oil_model(tmp_path, monkeypatch):
     from backend.updown import api as updown_api
     updown_api._store.cache_clear()
     ids = [c[0] for c in tracker.COLLECTORS]
-    assert ids[-10:] == ["oil-A", "oil-B", "oil-C", "oil-D", "oil-E", "gas-A", "gas-B", "gas-C", "gas-D", "gas-E"]
+    assert ids[-11:] == ["oil-A", "oil-B", "oil-C", "oil-D", "oil-E", "oil-CUCK",
+                         "gas-A", "gas-B", "gas-C", "gas-D", "gas-E"]
     (tmp_path / "wti").mkdir()
     (tmp_path / "wti" / "health.json").write_text(json.dumps({
         "last_heartbeat": datetime.now(timezone.utc).isoformat(), "errors": {"B:wti-15m": "boom", "watch": "x"}}))
@@ -480,3 +482,80 @@ def test_trend_is_not_stretched_over_a_daily_window():
     p_15m = ms.model_c(up[-1], up[-1], 900, up, None, now, now + 900)
     p_day = ms.model_c(up[-1], up[-1], 18 * 3600, up, None, now, now + 18 * 3600)
     assert 0.5 < p_day < p_15m  # same 15-minute lean, diluted by a day's worth of uncertainty
+
+
+# ---- the cuck rule: hourly windows, last 12 minutes, 11c edge, hold to settlement ---------
+def test_cuck_rule_settings_are_its_own_and_configurable():
+    base = Settings(products=wti_products(("15m", "1h", "1d")), take_profit_target=0.5, stop_loss=0.5)
+    assert WTI.model_settings("D", base) is base
+    cuck = WTI.model_settings("cuck", base, env={})
+    assert [p.key for p in cuck.products] == ["wti-1h"]
+    assert (cuck.min_edge, cuck.entry_after_seconds, cuck.entry_before_end_seconds) == (0.11, 2880, 30)
+    assert (cuck.take_profit_target, cuck.stop_loss, cuck.price_min, cuck.price_max) == (0, 0, 0.10, 0.90)
+    assert cuck.max_stake == base.max_stake and cuck.daily_loss_limit == base.daily_loss_limit
+    tuned = WTI.model_settings("CUCK", base, env={"WTI_CUCK_MIN_EDGE": "0.15", "WTI_CUCK_LAST_SECONDS": "600"})
+    assert (tuned.min_edge, tuned.entry_after_seconds) == (0.15, 3000)
+    with pytest.raises(ValueError):
+        WTI.model_settings("CUCK", base, env={"WTI_CUCK_LAST_SECONDS": "10"})
+    assert WTI.models()[-1] == "CUCK" and WTI.lead() == "CUCK"
+    assert "CUCK" not in NATGAS.models() and NATGAS.lead() == "E"
+
+
+def test_cuck_rule_trades_only_late_in_the_hour_with_a_big_edge_and_holds(tmp_path):
+    from backend.wti.models import ModelSet
+    from backend.wti.worker import Desk
+
+    start = int(ts(2026, 11, 24, 3, 0))  # quiet hour: no scheduled news
+    now = [start + 300.0]
+    ask = [0.50]
+
+    class Feed(FakeFeed):
+        async def book(self, slug):
+            self._count("book")
+            return Book(((round(ask[0] - 0.02, 2), 300),), ((ask[0], 300),), self.clock())
+
+    feed = Feed(lambda: now[0])
+    settings = Settings(products=wti_products(("15m", "1h")), max_index_age=30, take_profit_target=0.5,
+                        stop_loss=0.5)
+    desk = Desk(feed, settings, models=("D", "CUCK"), directory=tmp_path, clock=lambda: now[0])
+    cuck, d = desk.workers["CUCK"], desk.workers["D"]
+
+    # Five minutes into the hour: D trades the 15-minute window; the cuck rule waits.
+    for _ in range(2):
+        asyncio.run(desk.tick())
+        now[0] += 2
+    assert {t["key"] for t in d.store.open_trades()} >= {"wti-15m"}
+    assert cuck.store.open_trades() == []
+
+    # Ten minutes before the end of the hour, size the ask so the blend clears 11c by a little, then by less.
+    def fair_d(at):
+        book = Book(((0.48, 300),), ((0.50, 300),), at)
+        return ModelSet(None, None).model_d(83.0, 83.12, start + 3600 - at, closes(), book, at, start + 3600)
+
+    now[0] = start + 3600 - 600
+    fair = fair_d(now[0])
+    assert fair > 0.75  # the oil price is well above the line late in the hour
+    theta = 0.095
+    edge_at = lambda price: fair - price - theta * price * (1 - price)  # noqa: E731
+    ask[0] = max(p / 100 for p in range(10, 91) if 0.03 <= edge_at(p / 100) < 0.11)
+    for _ in range(2):
+        asyncio.run(desk.tick())
+        now[0] += 2
+    assert cuck.store.open_trades() == []  # an edge under 11c is not enough
+
+    now[0] = start + 3600 - 540
+    ask[0] = max(p / 100 for p in range(10, 91) if 0.12 <= edge_at(p / 100) - 0.01)
+    for _ in range(2):
+        asyncio.run(desk.tick())
+        now[0] += 2
+    trade, = cuck.store.open_trades()
+    assert trade["key"] == "wti-1h" and trade["side"] == "UP" and trade["model"] == "CUCK"
+    assert trade.get("take_profit_price") is None and trade.get("stop_loss_price") is None
+
+    # It holds into settlement and is paid out.
+    now[0] = start + 3600 + 20
+    feed.settled["wti-1h"] = 83.30
+    asyncio.run(desk.tick())
+    closed = [t for t in cuck.store.trades(10) if t.get("status") == "CLOSED"]
+    assert closed and closed[0]["key"] == "wti-1h" and closed[0]["outcome"] == "UP" and closed[0]["net_pnl"] > 0
+    assert closed[0]["exit_reason"] == "settlement"

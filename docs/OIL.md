@@ -1,5 +1,7 @@
 # Energy paper desks: 🛢️ WTI crude and 🔥 natural gas
 
+> **The cuck rule** is the oil desk's lead account: hourly windows only, the last 12 minutes, an 11¢ edge, held to settlement. The 15-minute oil markets showed no edge in a 9-day backtest of Polymarket's real prices. See [CUCK_RULE.md](CUCK_RULE.md).
+
 The two desks run the same engine (`backend/wti`). Natural gas (`backend/natgas`) is covered at the end of this page; everything else here applies to both.
 
 **PAPER_ONLY.** The desk paper-trades Polymarket US **"WTI Crude Up or Down"** markets on the same engine as the gold desk, with every gold feature. Five fair-value models compete live, each with its own $100 paper account, so the best one can be picked from real results.
